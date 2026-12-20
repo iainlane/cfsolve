@@ -63,6 +63,20 @@ impl Names {
         names
     }
 
+    /// Removes every pair whose session name is `session`.
+    fn remove_session(&mut self, session: &str) {
+        if let Some(reference) = self.to_reference.remove(session) {
+            self.to_session.remove(&reference);
+        }
+        if let Some(reference) = self
+            .to_session
+            .iter()
+            .find_map(|(reference, value)| (value == session).then(|| reference.clone()))
+        {
+            self.to_session.remove(&reference);
+        }
+    }
+
     /// Pairs `session` with `reference`, in place of any pair either name had.
     fn pair(&mut self, session: String, reference: String) {
         if let Some(old) = self.to_reference.remove(&session) {
@@ -90,9 +104,12 @@ impl Vocabulary {
         for (index, strings) in session.iter().enumerate() {
             let mut votes = Votes::new();
             if let Some(partner) = partners[index] {
-                for pair in aligned_names(strings.as_ref(), &reference[partner - 1]) {
-                    *votes.entry(pair).or_default() += 1;
-                    *all.entry(pair).or_default() += 1;
+                for (session, reference, weight) in
+                    aligned_names(strings.as_ref(), &reference[partner - 1])
+                {
+                    let pair = (session, reference);
+                    *votes.entry(pair).or_default() += weight;
+                    *all.entry(pair).or_default() += weight;
                 }
             }
             probes.push(Names::one_to_one(&votes));
@@ -119,6 +136,16 @@ impl Vocabulary {
         for (session, reference) in pairs {
             // Identical names are kept too, so the program-wide map cannot rename them.
             names.pair(session, reference.to_owned());
+        }
+    }
+
+    /// Removes mappings whose session name is reserved for the record envelope.
+    pub(crate) fn forbid_sessions(&mut self, sessions: &[&str]) {
+        for session in sessions {
+            self.global.remove_session(session);
+            for names in &mut self.probes {
+                names.remove_session(session);
+            }
         }
     }
 
@@ -248,7 +275,7 @@ fn best_partners<'a>(
 /// The lowest similarity that pairs two probes. Below it, probes share mostly common wrapper
 /// strings: unrelated probes score at most 0.2. The devtools probe scores only about 0.5 against
 /// its reference, and drops to 0.49 in programs that never name `document`.
-const MIN_PAIR_SIMILARITY: f64 = 0.35;
+const MIN_PAIR_SIMILARITY: f64 = 0.3;
 
 /// Pairs probes by descending Jaccard similarity of stable strings, using each reference probe
 /// at most once. Also retains each session probe's closest reference match regardless of
@@ -257,8 +284,14 @@ fn pair_probes<S: AsRef<[String]>>(
     session: &[S],
     reference: &[Vec<String>],
 ) -> (Vec<Option<usize>>, Vec<Option<Candidate>>) {
-    let session_sets = distinctive(session.iter().map(AsRef::as_ref));
-    let reference_sets = distinctive(reference.iter().map(Vec::as_slice));
+    let (mut session_sets, session_common) = distinctive(session.iter().map(AsRef::as_ref));
+    let (mut reference_sets, reference_common) = distinctive(reference.iter().map(Vec::as_slice));
+    for set in &mut session_sets {
+        set.retain(|text| !session_common.contains(*text) && !reference_common.contains(*text));
+    }
+    for set in &mut reference_sets {
+        set.retain(|text| !session_common.contains(*text) && !reference_common.contains(*text));
+    }
     // Each session probe's position, with one reference probe's similarity.
     let mut pairings: Vec<(usize, Candidate)> = Vec::new();
     for (index, session_set) in session_sets.iter().enumerate() {
@@ -299,7 +332,9 @@ fn pair_probes<S: AsRef<[String]>>(
 /// Returns strings that identify a probe across builds. Excludes randomized names, encrypted log
 /// messages regenerated for each build, and shared wrapper strings renamed together within a
 /// program.
-fn distinctive<'a>(probes: impl Iterator<Item = &'a [String]>) -> Vec<HashSet<&'a str>> {
+fn distinctive<'a>(
+    probes: impl Iterator<Item = &'a [String]>,
+) -> (Vec<HashSet<&'a str>>, HashSet<String>) {
     let mut sets: Vec<HashSet<&str>> = probes
         .map(|strings| {
             strings
@@ -316,10 +351,15 @@ fn distinctive<'a>(probes: impl Iterator<Item = &'a [String]>) -> Vec<HashSet<&'
         }
     }
     let probe_count = sets.len();
+    let common: HashSet<String> = counts
+        .iter()
+        .filter(|(_, count)| 2 * **count >= probe_count)
+        .map(|(text, _)| (*text).to_owned())
+        .collect();
     for set in &mut sets {
-        set.retain(|text| 2 * counts[text] < probe_count);
+        set.retain(|text| !common.contains(*text));
     }
-    sets
+    (sets, common)
 }
 
 /// Checks for an encrypted log message in the form `<base64>$<base64>`.
@@ -338,7 +378,10 @@ fn is_log_message(text: &str) -> bool {
 /// Aligns probe string sequences and pairs names between shared anchors: all of them when both
 /// sides have equal counts, otherwise only the names directly after an anchor. Also compares differing strings at matching positions to recover embedded
 /// names.
-fn aligned_names<'a>(session: &'a [String], reference: &'a [String]) -> Vec<(&'a str, &'a str)> {
+fn aligned_names<'a>(
+    session: &'a [String],
+    reference: &'a [String],
+) -> Vec<(&'a str, &'a str, usize)> {
     // Collapse repeated API loads so duplicate reads for one call do not split runs used to
     // align neighboring output names.
     let mut session: Vec<&str> = session.iter().map(String::as_str).collect();
@@ -367,7 +410,12 @@ fn aligned_names<'a>(session: &'a [String], reference: &'a [String]) -> Vec<(&'a
         left_names.dedup();
         right_names.dedup();
         if left_names.len() == right_names.len() {
-            pairs.extend(left_names.into_iter().zip(right_names));
+            pairs.extend(
+                left_names
+                    .into_iter()
+                    .zip(right_names)
+                    .map(|(session, reference)| (session, reference, 2)),
+            );
         } else if (i, j) != (0, 0)
             && i < run.session
             && j < run.reference
@@ -375,17 +423,22 @@ fn aligned_names<'a>(session: &'a [String], reference: &'a [String]) -> Vec<(&'a
             && is_name(reference[j])
         {
             // A build that drops or adds outputs inside a gap still stores the output computed
-            // by the strings just matched directly after them.
-            pairs.push((session[i], reference[j]));
+            // by the strings just matched directly after them. Such a pair is weaker evidence
+            // than one from an equal-length gap.
+            pairs.push((session[i], reference[j], 1));
         }
         if left_texts.len() == right_texts.len() {
             for (left, right) in left_texts.into_iter().zip(right_texts) {
-                pairs.extend(embedded_names(left, right));
+                pairs.extend(
+                    embedded_names(left, right)
+                        .into_iter()
+                        .map(|(session, reference)| (session, reference, 2)),
+                );
             }
         }
         (i, j) = (run.session + run.length, run.reference + run.length);
     }
-    pairs.retain(|(session, reference)| {
+    pairs.retain(|(session, reference, _)| {
         session == reference || !shared.contains(session) && !shared.contains(reference)
     });
     pairs
@@ -608,10 +661,13 @@ mod tests {
             ),
         ];
         for (session, reference, expected) in cases {
-            assert_eq!(
-                aligned_names(&strings(session), &strings(reference)),
-                expected
-            );
+            let session = strings(session);
+            let reference = strings(reference);
+            let got: Vec<_> = aligned_names(&session, &reference)
+                .into_iter()
+                .map(|(session, reference, _)| (session, reference))
+                .collect();
+            assert_eq!(got, expected);
         }
     }
 

@@ -33,6 +33,8 @@ struct HeaderJson<'response> {
 /// A payload and its scheduled send time.
 pub(crate) struct Submission {
     pub plaintext: Payload,
+    /// An already encoded body, when the plan builds one directly.
+    pub body: Option<Vec<u8>>,
     /// When to send it, in epoch milliseconds.
     pub send_at: i64,
 }
@@ -108,7 +110,10 @@ impl Channel<'_> {
     pub(super) async fn submit(&self, submission: &Submission, stage: Stage) -> Result<PostResult> {
         let name = format!("{}payload.json", stage.prefix());
         self.sink.json(&name, &submission.plaintext)?;
-        let body = self.encoder.encode(&submission.plaintext)?;
+        let body = match &submission.body {
+            Some(body) => body.clone(),
+            None => self.encoder.encode(&submission.plaintext)?,
+        };
         timing::sleep_until(submission.send_at).await;
         self.post(body, stage).await
     }

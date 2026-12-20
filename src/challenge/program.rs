@@ -57,6 +57,8 @@ pub struct ExtractedProgram {
     pub(crate) codec: Codec,
     /// The payload template's fields, in the order the session writes them.
     pub payload_fields: Vec<Field>,
+    /// The initial program's binary serializers and field table, when it uses them.
+    initial_serialization: Option<binary::InitialSerialization>,
 }
 
 impl ExtractedProgram {
@@ -75,6 +77,7 @@ impl ExtractedProgram {
             raw_body: self.raw_body,
             content_type: self.content_type.clone(),
             slots,
+            initial_serialization: self.initial_serialization.clone(),
         })
     }
 
@@ -190,6 +193,10 @@ impl<'source> PreparedSession<'source> {
             .context("decoding the initial VM program")?;
         // The program installs the key transform as `window[name] = factory(secret)`.
         let installed = installed::read(source, &initial_program)?;
+        let initial_serialization = source
+            .disassemble(&initial_program)
+            .ok()
+            .and_then(|listing| binary::read_initial(&listing));
         let secret = installed.built.get(&root.key_transform).with_context(|| {
             format!(
                 "the initial VM program does not build the key transform {}",
@@ -216,6 +223,7 @@ impl<'source> PreparedSession<'source> {
             bootstrap: root.bootstrap,
             codec: Codec::try_new(&root.alphabet, root.modulus, secret, root.seed_marker)?,
             payload_fields,
+            initial_serialization,
         };
         Ok(Self { script, program })
     }
@@ -779,19 +787,33 @@ pub struct SessionEncoder {
     raw_body: bool,
     content_type: String,
     slots: Option<binary::FieldSlots>,
+    initial_serialization: Option<binary::InitialSerialization>,
 }
 
 impl SessionEncoder {
     /// Encodes `payload` in the session's wire format.
     pub fn encode(&self, payload: &Payload) -> Result<Vec<u8>> {
         if let Some(slots) = &self.slots {
-            let bytes = binary::serialize(payload, slots)?;
-            return Ok(self.codec.encode_serialized_bytes(&bytes, self.seed));
+            if let Ok(bytes) = binary::serialize(payload, slots) {
+                return Ok(self.codec.encode_serialized_bytes(&bytes, self.seed));
+            }
         }
         if self.raw_body {
             return Ok(self.codec.encode_bytes(payload, self.seed));
         }
         Ok(self.codec.encode(payload, self.seed).into_bytes())
+    }
+
+    /// Returns the initial binary schemas and field table, when the build uses them.
+    #[must_use]
+    pub(crate) fn initial_serialization(&self) -> Option<&binary::InitialSerialization> {
+        self.initial_serialization.as_ref()
+    }
+
+    /// Encodes an already serialized payload with the session's codec.
+    #[must_use]
+    pub(crate) fn encode_serialized(&self, payload: &[u8]) -> Vec<u8> {
+        self.codec.encode_serialized_bytes(payload, self.seed)
     }
 
     #[must_use]

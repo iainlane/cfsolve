@@ -6,6 +6,7 @@ use url::Url;
 
 use super::platform;
 use crate::js::{JsObject, JsValue, Options, json};
+use crate::listing;
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
 
@@ -117,28 +118,20 @@ impl Fields {
 
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
-    if !(strings.stores_all(&[
-        reference::IMAGE_WIDTH,
-        reference::IMAGE_HEIGHT,
-        reference::IMAGE_EFFECTIVE_TYPE,
-        reference::IMAGE_ONLINE,
-        reference::IMAGE_COMPLETE,
-        reference::IMAGE_NATURAL_WIDTH,
-        reference::IMAGE_TIMESTAMP,
-    ]) && strings.has_all(&[
-        "naturalWidth",
-        "preload",
-        reference::IMAGE_LOAD_ERROR,
-        reference::IMAGE_PENDING,
-        reference::IMAGE_WORKER_TIMEOUT,
-        reference::IMAGE_AWAITING,
-    ])) {
+    if !(strings.has("preload") && strings.has("complete")) {
         return None;
     }
+    let timestamp = strings
+        .features()
+        .iter()
+        .find(|text| text.starts_with("\0\r"))
+        .and_then(|text| listing::decode_string(text, "").ok())?;
     Some(Fields {
-        timestamp_value: strings.decoded_after(reference::IMAGE_TIMESTAMP)?,
+        timestamp_value: timestamp,
         platform_property: probe.session_name(reference::PLATFORM_OPTION),
-        url_path: strings.decoded_starting("/ci/")?,
+        url_path: strings
+            .decoded_starting("/ci/")
+            .or_else(|| strings.decoded_starting("/di/"))?,
     })
 }
 

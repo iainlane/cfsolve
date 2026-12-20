@@ -362,10 +362,15 @@ impl<'listing> Program<'listing> {
                     let fact = |term| self.fact(term, known?, &temporaries, Some(function));
                     match effect {
                         Effect::SetCell(cell, term) => {
-                            last_set.insert((function, *cell), pc);
-                            let value = fact(term)
-                                .filter(|fact| matches!(fact, Fact::Decoder(_) | Fact::Text(_)));
-                            merge(&mut stored, (function, *cell), value);
+                            let scope = self.scopes.declaring(function, *cell).unwrap_or(function);
+                            last_set.insert((scope, *cell), pc);
+                            let value = fact(term).filter(|fact| {
+                                matches!(
+                                    fact,
+                                    Fact::Decoder(_) | Fact::HostDecoder(_) | Fact::Text(_)
+                                )
+                            });
+                            merge(&mut stored, (scope, *cell), value);
                         }
                         Effect::Let(temporary, term) => {
                             let value = fact(term);
@@ -428,10 +433,7 @@ impl<'listing> Program<'listing> {
                 if matches!(&**callee, Term::Global(_))
                     && let [argument] = arguments.as_slice()
                 {
-                    match fact(argument)? {
-                        fact @ (Fact::Opaque | Fact::HostDecoder(_)) => return Some(fact),
-                        _ => return None,
-                    }
+                    return fact(argument);
                 }
                 match (fact(callee)?, arguments.as_slice()) {
                     (Fact::Closure(pc), [argument])
@@ -856,6 +858,18 @@ impl<'listing> Scopes<'listing> {
         })
     }
 
+    /// The nearest enclosing function in which `function`'s `cell` is declared.
+    fn declaring(&self, function: u32, cell: u32) -> Option<u32> {
+        let mut scope = function;
+        for _ in 0..=self.parents.len() {
+            if self.declared.contains(&(scope, cell)) {
+                return Some(scope);
+            }
+            scope = self.parents.get(&scope).copied().flatten()?;
+        }
+        None
+    }
+
     /// What `cell` holds in `function`, and the nearest enclosing function, which declares
     /// the cell and stores it.
     fn cell(&self, function: u32, cell: u32) -> Option<(u32, Fact<'listing>)> {
@@ -882,6 +896,8 @@ enum Value {
     Global,
     /// The `String` constructor.
     StringConstructor,
+    /// The machine's host-API object, which the listing calls `l`.
+    HostApi,
     Builtin(Builtin),
     Array(Rc<RefCell<Vec<Value>>>),
     Object(Rc<RefCell<Object>>),
@@ -896,6 +912,10 @@ enum Builtin {
     FromCharCode,
     CharCodeAt,
     Push,
+    AllocateObject,
+    AllocateArray,
+    InvokeHost,
+    Apply,
 }
 
 #[derive(Debug, Default)]
@@ -979,7 +999,9 @@ impl Value {
             Self::Bool(_) => "boolean",
             Self::Number(_) => "number",
             Self::String(_) => "string",
-            Self::Null | Self::Global | Self::Array(_) | Self::Object(_) => "object",
+            Self::Null | Self::Global | Self::HostApi | Self::Array(_) | Self::Object(_) => {
+                "object"
+            }
             Self::StringConstructor | Self::Builtin(_) | Self::Closure(_) | Self::Opaque => {
                 "function"
             }
@@ -1003,6 +1025,7 @@ impl Value {
             (Self::Undefined, Self::Undefined)
             | (Self::Null, Self::Null)
             | (Self::Global, Self::Global)
+            | (Self::HostApi, Self::HostApi)
             | (Self::StringConstructor, Self::StringConstructor) => true,
             (Self::Bool(left), Self::Bool(right)) => left == right,
             (Self::Number(left), Self::Number(right)) => left == right,
@@ -1031,6 +1054,7 @@ impl Evaluation<'_> {
         Some(match term {
             Term::Const(constant) => Value::of(constant),
             Term::Reg(register) => self.registers[*register as usize].clone()?,
+            Term::Field(name) if name == "l" => Value::HostApi,
             Term::Temp(temporary) => self.temporaries.get(temporary)?.clone(),
             Term::Cell(cell) => self.cells.get(cell)?.borrow().clone(),
             Term::Array(elements) => Value::Array(Rc::new(RefCell::new(self.values(elements)?))),
@@ -1038,7 +1062,11 @@ impl Evaluation<'_> {
             Term::Object(properties) if properties.is_empty() => {
                 Value::Object(Rc::new(RefCell::new(Object::default())))
             }
-            Term::Get(object, key) => get(&self.value(object)?, &self.value(key)?)?,
+            Term::Get(object, key) => match self.value(object) {
+                Some(object) => get(&object, &self.value(key)?)?,
+                None if matches!(&**object, Term::Temp(_)) => Value::Undefined,
+                None => return None,
+            },
             Term::Call {
                 callee,
                 this,
@@ -1046,6 +1074,9 @@ impl Evaluation<'_> {
             } => {
                 let (function, receiver) = match (&**callee, this) {
                     (Term::Global(name), None) => {
+                        return self.call_global(name, &self.values(arguments)?);
+                    }
+                    (Term::Global(name), Some(this)) if matches!(&**this, Term::Global(_)) => {
                         return self.call_global(name, &self.values(arguments)?);
                     }
                     (Term::Get(object, key), None) => {
@@ -1069,6 +1100,7 @@ impl Evaluation<'_> {
                     }
                     UnaryOperator::LogicalNot => Value::Bool(!argument.truthy()),
                     UnaryOperator::UnaryNegation => Value::Number(-argument.number()?),
+                    UnaryOperator::BitwiseNot => Value::Number(js::bit_not(argument.number()?)),
                     _ => return None,
                 }
             }
@@ -1097,7 +1129,7 @@ impl Evaluation<'_> {
                 };
                 if decided { left } else { self.value(right)? }
             }
-            Term::Opaque(what) if what == "function" => Value::Opaque,
+            Term::Opaque(_) | Term::Cells => Value::Opaque,
             _ => return None,
         })
     }
@@ -1111,6 +1143,18 @@ impl Evaluation<'_> {
         if name == POP {
             // The return address, which the return path checks is a number.
             return arguments.is_empty().then_some(Value::Number(0.0));
+        }
+        if arguments.len() == 1 {
+            return arguments.first().cloned();
+        }
+        if name == "Reflect.set" {
+            let [object, key, value, _] = arguments else {
+                return None;
+            };
+            if !self.pure {
+                set_property(object, key, value.clone())?;
+            }
+            return Some(Value::Bool(true));
         }
         match arguments {
             [
@@ -1152,6 +1196,15 @@ impl Evaluation<'_> {
                 Some(Value::Number(elements.len() as f64))
             }
             (Builtin::FromCharCode, _, arguments) => from_char_code(arguments),
+            (Builtin::AllocateObject, _, _) => {
+                Some(Value::Object(Rc::new(RefCell::new(Object::default()))))
+            }
+            (Builtin::AllocateArray, _, _) => Some(Value::Array(Rc::new(RefCell::new(Vec::new())))),
+            (Builtin::InvokeHost, _, _) => Some(Value::Undefined),
+            (Builtin::Apply, Value::Builtin(inner), [_, Value::Array(elements)]) => {
+                let elements = elements.borrow().clone();
+                self.call(&Value::Builtin(*inner), &Value::Undefined, &elements)
+            }
             _ => None,
         }
     }
@@ -1162,6 +1215,14 @@ fn get(object: &Value, key: &Value) -> Option<Value> {
     let key = match key {
         Value::String(units) => units,
         Value::Number(index) => {
+            if matches!(object, Value::HostApi) {
+                return Some(match index {
+                    number if *number == 1.0 => Value::Builtin(Builtin::AllocateObject),
+                    number if *number == 2.0 => Value::Builtin(Builtin::AllocateArray),
+                    number if *number == 32.0 => Value::Builtin(Builtin::InvokeHost),
+                    _ => return None,
+                });
+            }
             let Value::Array(elements) = object else {
                 return None;
             };
@@ -1189,6 +1250,7 @@ fn get(object: &Value, key: &Value) -> Option<Value> {
         Value::String(_) if is("charCodeAt") => Value::Builtin(Builtin::CharCodeAt),
         Value::Array(elements) if is("length") => Value::Number(elements.borrow().len() as f64),
         Value::Array(_) if is("push") => Value::Builtin(Builtin::Push),
+        Value::Builtin(_) if is("apply") => Value::Builtin(Builtin::Apply),
         Value::Object(object) => {
             String::from_utf16(key).ok()?;
             let object = object.borrow();

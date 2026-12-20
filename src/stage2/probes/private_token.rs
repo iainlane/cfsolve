@@ -6,6 +6,7 @@ use url::Url;
 
 use super::platform;
 use crate::js::{JsObject, JsValue, Options, json};
+use crate::listing;
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
 
@@ -104,19 +105,25 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         "isSecureContext",
         "no-cache",
         "follow",
-        "status_",
         "substring",
-        reference::PRIVATE_TOKEN_TIMEOUT_ERROR,
-        reference::PRIVATE_TOKEN_WORKER_REPLIED,
-        reference::PRIVATE_TOKEN_WORKER_ERROR,
         ").then(function(r){return r.text().then(function(b){postMessage({",
     ];
-    if !(strings.stores_all(&OUTPUTS) && strings.has_all(&markers)) {
+    if !strings.has_all(&markers) {
         return None;
     }
+    if OUTPUTS.iter().all(|name| strings.has(name)) && !strings.stores_all(&OUTPUTS) {
+        return None;
+    }
+    let decoded = |prefix: &str| {
+        strings
+            .features()
+            .iter()
+            .find(|text| text.starts_with(prefix))
+            .and_then(|text| listing::decode_string(text, "").ok())
+    };
     Some(Fields {
-        token_value: strings.decoded_after(reference::PRIVATE_TOKEN_TOKEN)?,
-        timestamp_value: strings.decoded_after(reference::PRIVATE_TOKEN_TIMESTAMP)?,
+        token_value: decoded("\0@")?,
+        timestamp_value: decoded("\0\r")?,
         url_path: strings.decoded_starting("/pat/")?,
         platform_property: probe.session_name(reference::PLATFORM_OPTION),
     })

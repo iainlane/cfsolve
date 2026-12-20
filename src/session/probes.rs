@@ -132,6 +132,7 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         &schedule,
         engine,
     )?;
+    let metadata_records = records.clone();
     let mut plaintext = plan.assemble(
         &State {
             environment: merged.environment(&options, &window),
@@ -146,10 +147,30 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         "the assembled payload holds nothing besides records"
     );
     payload::append_send_time_at(&mut plaintext, &merged.state, &options, schedule.send_at);
+    let serialized_body = if let Some(initial) = session.encoder.initial_serialization() {
+        let mut prefix = [0u8; 8];
+        getrandom::fill(&mut prefix).context("drawing the second payload prefix")?;
+        let locale = "en-us".to_owned();
+        let selector_log = plan.selector_log(&options);
+        let bytes = plan.serialize_second(
+            initial,
+            &plaintext,
+            &merged.first,
+            &metadata_records,
+            selector_log,
+            &locale,
+            &profile.document.shadow_root,
+            prefix,
+        )?;
+        bytes.map(|bytes| session.encoder.encode_serialized(&bytes))
+    } else {
+        None
+    };
     let geometry = window_geometry(plan, replay.as_ref(), &plaintext);
     Ok(ProbeSubmission {
         payload: Submission {
             plaintext,
+            body: serialized_body,
             send_at: schedule.send_at,
         },
         options,

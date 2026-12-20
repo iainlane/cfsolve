@@ -168,7 +168,6 @@ impl Fields {
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
     if !strings.has_all(&[
-        reference::DOM_MUTATION_RESULT,
         "contains",
         "parentNode",
         "insertRule",

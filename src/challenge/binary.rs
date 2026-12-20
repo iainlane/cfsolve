@@ -273,3 +273,874 @@ fn write_object(out: &mut Vec<u8>, properties: &JsObject) -> Result<()> {
     }
     Ok(())
 }
+
+/// A parsed serializer schema and the slot order used for a payload.
+#[derive(Clone, Debug)]
+pub(crate) struct SecondSchema {
+    pub schema: JsonValue,
+    pub tag: u8,
+}
+
+/// The per-session second-stage serializer configuration recovered from a response program.
+#[derive(Clone, Debug)]
+pub(crate) struct SecondSerialization {
+    pub probes: Vec<SecondSchema>,
+    pub main: TaggedOrder,
+    pub metadata: TaggedOrder,
+}
+
+/// A root tag and the order in which schema slot keys are serialized.
+#[derive(Clone, Debug)]
+pub(crate) struct TaggedOrder {
+    pub tag: u8,
+    pub order: Vec<usize>,
+}
+
+/// The initial program's binary schemas and declaration name table.
+#[derive(Clone, Debug)]
+pub(crate) struct InitialSerialization {
+    pub main: JsonValue,
+    pub metadata: JsonValue,
+    pub fields: Vec<String>,
+}
+
+use std::collections::HashMap;
+
+use serde_json::Value as JsonValue;
+use crate::vm::{Constant, Effect, Listing, Term};
+
+#[derive(Clone, Debug)]
+enum SimpleValue {
+    Scalar(JsValue),
+    Container(u32),
+    Unknown,
+}
+
+struct Containers {
+    values: HashMap<u32, std::collections::BTreeMap<String, SimpleValue>>,
+    next: u32,
+}
+
+impl Containers {
+    fn new() -> Self {
+        Self {
+            values: HashMap::new(),
+            next: 0,
+        }
+    }
+
+    fn create(&mut self) -> u32 {
+        let id = self.next;
+        self.next += 1;
+        self.values.insert(id, std::collections::BTreeMap::new());
+        id
+    }
+
+    fn set(&mut self, id: u32, key: String, value: SimpleValue) {
+        if let Some(map) = self.values.get_mut(&id) {
+            map.insert(key, value);
+        }
+    }
+}
+
+fn key_string(value: &SimpleValue) -> Option<String> {
+    let SimpleValue::Scalar(value) = value else {
+        return None;
+    };
+    match value {
+        JsValue::String(text) => Some(text.clone()),
+        JsValue::Number(number) if number.fract() == 0.0 && *number >= 0.0 => {
+            Some((*number as u64).to_string())
+        }
+        JsValue::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn eval_simple(
+    term: &Term,
+    registers: &HashMap<u8, SimpleValue>,
+    temps: &[SimpleValue],
+    containers: &mut Containers,
+) -> SimpleValue {
+    match term {
+        Term::Const(Constant::Number(number)) => SimpleValue::Scalar(JsValue::Number(*number)),
+        Term::Const(Constant::String(text)) => SimpleValue::Scalar(JsValue::String(text.clone())),
+        Term::Const(Constant::Bool(value)) => SimpleValue::Scalar(JsValue::Bool(*value)),
+        Term::Const(Constant::Null) => SimpleValue::Scalar(JsValue::Null),
+        Term::Const(Constant::Undefined) => SimpleValue::Scalar(JsValue::Undefined),
+        Term::Reg(register) => registers
+            .get(register)
+            .cloned()
+            .unwrap_or(SimpleValue::Unknown),
+        Term::Temp(index) => temps
+            .get(*index)
+            .cloned()
+            .unwrap_or(SimpleValue::Unknown),
+        Term::Call {
+            callee,
+            this: None,
+            arguments,
+        } if arguments.is_empty()
+            && matches!(
+                callee.as_ref(),
+                Term::Get(receiver, key)
+                    if matches!(receiver.as_ref(), Term::Field(field) if field == "l")
+                        && matches!(key.as_ref(), Term::Const(Constant::Number(number)) if *number == 2.0)
+            ) =>
+        {
+            SimpleValue::Container(containers.create())
+        }
+        Term::Call {
+            callee,
+            this: None,
+            arguments,
+        } if arguments.is_empty() => {
+            let _ = callee;
+            SimpleValue::Unknown
+        }
+        Term::Array(elements) => {
+            let id = containers.create();
+            for (index, element) in elements.iter().enumerate() {
+                let value = eval_simple(element, registers, temps, containers);
+                containers.set(id, index.to_string(), value);
+            }
+            SimpleValue::Container(id)
+        }
+        Term::Binary(oxc::syntax::operator::BinaryOperator::Addition, left, right) => {
+            let (left, right) = (
+                eval_simple(left, registers, temps, containers),
+                eval_simple(right, registers, temps, containers),
+            );
+            match (left, right) {
+                (SimpleValue::Scalar(JsValue::Number(a)), SimpleValue::Scalar(JsValue::Number(b))) => {
+                    SimpleValue::Scalar(JsValue::Number(a + b))
+                }
+                _ => SimpleValue::Unknown,
+            }
+        }
+        _ => SimpleValue::Unknown,
+    }
+}
+
+fn scan_containers(listing: &Listing) -> Containers {
+    let mut registers: HashMap<u8, SimpleValue> = HashMap::new();
+    let mut temps: Vec<SimpleValue> = Vec::new();
+    let mut containers = Containers::new();
+    for instruction in listing.instructions.values() {
+        let Some(path) = instruction
+            .paths
+            .iter()
+            .find(|path| {
+                path.effects.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Set(_, _) | Effect::Let(_, _) | Effect::SetProperty { .. }
+                    )
+                })
+            })
+            .or_else(|| instruction.paths.first())
+        else {
+            continue;
+        };
+        for effect in &path.effects {
+            match effect {
+                Effect::Let(index, term) => {
+                    let value = eval_simple(term, &registers, &temps, &mut containers);
+                    if temps.len() <= *index {
+                        temps.resize(index + 1, SimpleValue::Unknown);
+                    }
+                    temps[*index] = value;
+                }
+                Effect::Set(register, term) => {
+                    let value = eval_simple(term, &registers, &temps, &mut containers);
+                    registers.insert(*register, value);
+                }
+                Effect::SetProperty {
+                    object,
+                    key,
+                    value,
+                } => {
+                    let object = eval_simple(object, &registers, &temps, &mut containers);
+                    let SimpleValue::Container(id) = object else {
+                        continue;
+                    };
+                    let key = eval_simple(key, &registers, &temps, &mut containers);
+                    let Some(key) = key_string(&key) else {
+                        continue;
+                    };
+                    let value = eval_simple(value, &registers, &temps, &mut containers);
+                    containers.set(id, key, value);
+                }
+                _ => {}
+            }
+        }
+    }
+    containers
+}
+
+fn config_candidate(containers: &Containers, id: u32, size: usize) -> Option<TaggedOrder> {
+    let map = containers.values.get(&id)?;
+    let Some(SimpleValue::Scalar(JsValue::Number(tag))) = map.get("0") else {
+        return None;
+    };
+    let tag = u8::try_from(*tag as i64).ok()?;
+    let Some(SimpleValue::Container(order_id)) = map.get("1") else {
+        return None;
+    };
+    let order_map = containers.values.get(order_id)?;
+    if order_map.len() != size {
+        return None;
+    }
+    let mut order = Vec::with_capacity(size);
+    for index in 0..size {
+        let Some(SimpleValue::Scalar(JsValue::Number(value))) = order_map.get(&index.to_string())
+        else {
+            return None;
+        };
+        if *value < 0.0 || value.fract() != 0.0 {
+            return None;
+        }
+        let value = *value as usize;
+        order.push(value);
+    }
+    let mut sorted = order.clone();
+    sorted.sort_unstable();
+    (sorted == (0..size).collect::<Vec<_>>()).then_some(TaggedOrder { tag, order })
+}
+
+fn find_config(containers: &Containers, size: usize) -> Option<TaggedOrder> {
+    let mut found = None;
+    for &id in containers.values.keys() {
+        if let Some(config) = config_candidate(containers, id, size) {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(config);
+        }
+    }
+    found
+}
+
+fn json_entries(schema: &JsonValue) -> Option<&Vec<JsonValue>> {
+    let values = schema.as_array()?;
+    (values.first()?.as_u64()? == 16).then_some(())?;
+    values.get(1)?.as_array()
+}
+
+/// Recovers the initial binary payload schemas and declaration field table.
+pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
+    use crate::challenge::is_hex_name;
+    let mut main = None;
+    let mut metadata = None;
+    for instruction in listing.instructions.values() {
+        for path in &instruction.paths {
+            for effect in &path.effects {
+                let mut texts = Vec::new();
+                let term = match effect {
+                    Effect::Set(_, term) | Effect::Let(_, term) | Effect::SetCell(_, term) => term,
+                    Effect::SetProperty { value, .. } => value.as_ref(),
+                    _ => continue,
+                };
+                term.visit(&mut |term| {
+                    if let Term::Const(Constant::String(text)) = term {
+                        texts.push(text.clone());
+                    }
+                });
+                for text in texts {
+                    if !text.starts_with("[16,") {
+                        continue;
+                    }
+                    let Ok(schema) = serde_json::from_str::<JsonValue>(&text) else {
+                        continue;
+                    };
+                    let Some(entries) = json_entries(&schema) else {
+                        continue;
+                    };
+                    if entries.len() == 58 && main.is_none() {
+                        main = Some(schema);
+                    } else if entries.len() == 7 && metadata.is_none() {
+                        metadata = Some(schema);
+                    }
+                }
+            }
+        }
+    }
+    let containers = scan_containers(listing);
+    let mut candidates = Vec::new();
+    for map in containers.values.values() {
+        if map.len() < 40 {
+            continue;
+        }
+        let mut names = Vec::with_capacity(map.len());
+        let mut ok = true;
+        for index in 0..map.len() {
+            let Some(SimpleValue::Scalar(JsValue::String(name))) = map.get(&index.to_string()) else {
+                ok = false;
+                break;
+            };
+            if !is_hex_name(name) {
+                ok = false;
+                break;
+            }
+            names.push(name.clone());
+        }
+        if ok {
+            candidates.push(names);
+        }
+    }
+    let fields = candidates.into_iter().max_by_key(Vec::len)?;
+    Some(InitialSerialization {
+        main: main?,
+        metadata: metadata?,
+        fields,
+    })
+}
+
+fn owner_functions(listing: &Listing) -> Vec<u32> {
+    let mut functions: Vec<u32> = listing.functions.iter().map(|function| function.pc).collect();
+    functions.sort_unstable();
+    functions.dedup();
+    functions
+}
+
+fn owner_of(functions: &[u32], pc: u32) -> u32 {
+    functions
+        .iter()
+        .rev()
+        .find(|&&function| function <= pc)
+        .copied()
+        .unwrap_or(0)
+}
+
+fn string_constants(term: &Term, out: &mut Vec<String>) {
+    term.visit(&mut |term| {
+        if let Term::Const(Constant::String(text)) = term {
+            out.push(text.clone());
+        }
+    });
+}
+
+/// Recovers per-probe schemas and the main/metadata serializers from a response program.
+pub(crate) fn read_second(listing: &Listing, probe_count: usize) -> Result<Option<SecondSerialization>> {
+    let functions = owner_functions(listing);
+    let mut wrappers: HashMap<u32, SecondSchema> = HashMap::new();
+    for instruction in listing.instructions.values() {
+        let owner = owner_of(&functions, instruction.pc);
+        for path in &instruction.paths {
+            for effect in &path.effects {
+                let mut terms = Vec::new();
+                let term = match effect {
+                    Effect::Set(_, term) | Effect::Let(_, term) | Effect::SetCell(_, term) => term,
+                    Effect::SetProperty { value, .. } => value.as_ref(),
+                    _ => continue,
+                };
+                string_constants(term, &mut terms);
+                for text in terms {
+                    if !text.starts_with("[16,") {
+                        continue;
+                    }
+                    let Ok(schema) = serde_json::from_str::<JsonValue>(&text) else {
+                        continue;
+                    };
+                    let Some(entries) = json_entries(&schema) else {
+                        continue;
+                    };
+                    let values = schema.as_array().expect("schema checked as array");
+                    let Some(tag) = values.get(2).and_then(JsonValue::as_u64) else {
+                        continue;
+                    };
+                    if entries.len() <= 30 {
+                        wrappers.entry(owner).or_insert(SecondSchema {
+                            schema,
+                            tag: u8::try_from(tag).context("probe schema tag out of range")?,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if wrappers.is_empty() {
+        return Ok(None);
+    }
+    let mut callers: HashMap<u32, Vec<u32>> = HashMap::new();
+    for instruction in listing.instructions.values() {
+        let caller = owner_of(&functions, instruction.pc);
+        for path in &instruction.paths {
+            for effect in &path.effects {
+                let mut terms = Vec::new();
+                match effect {
+                    Effect::Set(_, term) | Effect::Let(_, term) | Effect::SetCell(_, term) => {
+                        terms.push(term);
+                    }
+                    Effect::SetProperty { object, key, value } => {
+                        terms.extend([object.as_ref(), key.as_ref(), value.as_ref()]);
+                    }
+                    _ => {}
+                }
+                for term in terms {
+                    term.visit(&mut |term| {
+                        if let Term::Closure { pc, .. } = term {
+                            if wrappers.contains_key(pc) {
+                                callers.entry(caller).or_default().push(*pc);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    let (_, order) = callers
+        .into_iter()
+        .map(|(caller, list)| {
+            let mut unique = Vec::new();
+            for wrapper in list {
+                if !unique.contains(&wrapper) {
+                    unique.push(wrapper);
+                }
+            }
+            (caller, unique)
+        })
+        .max_by_key(|(_, unique)| unique.len())
+        .context("the response program has no probe serializer calls")?;
+    ensure!(
+        order.len() == probe_count,
+        "the response program serializes {} probe schemas for {probe_count} probes",
+        order.len()
+    );
+    let probes = order
+        .into_iter()
+        .map(|wrapper| {
+            wrappers
+                .get(&wrapper)
+                .cloned()
+                .with_context(|| format!("missing probe schema for wrapper {wrapper}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let containers = scan_containers(listing);
+    let main = find_config(&containers, 58)
+        .context("the response program has no main binary serializer config")?;
+    let metadata = find_config(&containers, 7)
+        .context("the response program has no metadata binary serializer config")?;
+    Ok(Some(SecondSerialization {
+        probes,
+        main,
+        metadata,
+    }))
+}
+
+fn json_key_string(key: &JsonValue) -> Option<String> {
+    match key {
+        JsonValue::String(text) => Some(text.clone()),
+        JsonValue::Number(number) => number.as_u64().map(|value| value.to_string()),
+        _ => None,
+    }
+}
+
+fn node_tag(node: &JsonValue) -> Result<u64> {
+    node.get(0)
+        .and_then(JsonValue::as_u64)
+        .context("binary schema node has no type")
+}
+
+fn number_from(value: &JsValue) -> Result<f64> {
+    value.as_f64().context("binary payload number field is not a number")
+}
+
+
+fn write_varint(out: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let byte = (value & 0x7f) as u8;
+        value >>= 7;
+        if value == 0 {
+            out.push(byte);
+            break;
+        }
+        out.push(byte | 0x80);
+    }
+}
+
+fn matches_schema(descriptor: Option<&JsonValue>, value: &JsValue) -> bool {
+    if value.is_undefined() {
+        return false;
+    }
+    let Some(descriptor) = descriptor else {
+        return true;
+    };
+    let Some(descriptor) = descriptor.as_array() else {
+        return true;
+    };
+    let Some(tag) = descriptor.first().and_then(JsonValue::as_u64) else {
+        return true;
+    };
+    match tag {
+        0..=5 | 11 => matches!(value, JsValue::Number(_)),
+        6 => matches!(value, JsValue::Bool(_)),
+        7 | 8 | 12 => matches!(value, JsValue::String(_)),
+        10 => match descriptor.get(1) {
+            Some(JsonValue::Array(kind)) if kind.first().and_then(JsonValue::as_u64) == Some(2) => {
+                matches!(value, JsValue::Object(_))
+            }
+            Some(JsonValue::Array(kind)) if kind.first().and_then(JsonValue::as_u64) == Some(3) => {
+                matches!(value, JsValue::Object(_))
+            }
+            _ => true,
+        },
+        14 | 19 => matches_schema(descriptor.get(2), value),
+        15 => matches!(value, JsValue::Array(_)),
+        16 => matches!(value, JsValue::Object(_)),
+        18 => matches!(value, JsValue::Array(_) | JsValue::Object(_)),
+        _ => true,
+    }
+}
+
+fn encode_dynamic(out: &mut Vec<u8>, descriptor: Option<&JsonValue>, value: &JsValue) -> Result<()> {
+    match value {
+        JsValue::Undefined => bail!("undefined binary dynamic value"),
+        JsValue::Null => {
+            out.push(0);
+            Ok(())
+        }
+        JsValue::Bool(value) => {
+            out.push(1);
+            out.push(u8::from(*value));
+            Ok(())
+        }
+        JsValue::Number(number) => {
+            if number.is_finite() && number.fract() == 0.0 {
+                if (f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(number) {
+                    out.push(3);
+                    out.extend_from_slice(&(*number as i32).to_le_bytes());
+                    return Ok(());
+                }
+                if *number >= 0.0 && *number < 18_446_744_073_709_551_616.0 {
+                    out.push(2);
+                    out.extend_from_slice(&(*number as u64).to_le_bytes());
+                    return Ok(());
+                }
+                if *number >= -9_223_372_036_854_775_808.0 && *number < 9_223_372_036_854_775_808.0
+                {
+                    out.push(6);
+                    out.extend_from_slice(&(*number as i64).to_le_bytes());
+                    return Ok(());
+                }
+            }
+            ensure!(number.is_finite(), "binary payload number is not finite");
+            out.push(4);
+            out.extend_from_slice(&number.to_le_bytes());
+            Ok(())
+        }
+        JsValue::String(text) => {
+            out.push(5);
+            write_string(out, text)
+        }
+        JsValue::Array(values) => {
+            let count = u16::try_from(values.len()).context("binary payload array is too long")?;
+            out.push(8);
+            out.extend_from_slice(&count.to_le_bytes());
+            let element: Option<&JsonValue> = match descriptor {
+                Some(descriptor) => descriptor.as_array().and_then(|array| {
+                    if array.first().and_then(JsonValue::as_u64) == Some(0) {
+                        array.get(1).filter(|value| !value.is_null())
+                    } else {
+                        Some(descriptor)
+                    }
+                }),
+                None => None,
+            };
+            for value in values {
+                encode_dynamic(out, element, value)?;
+            }
+            Ok(())
+        }
+        JsValue::Object(properties) => {
+            let typed = descriptor
+                .and_then(JsonValue::as_array)
+                .filter(|array| array.first().and_then(JsonValue::as_u64) == Some(2));
+            if let Some(typed) = typed {
+                out.push(10);
+                let pairs = typed.get(1).and_then(JsonValue::as_array);
+                let Some(pairs) = pairs else {
+                    bail!("typed object schema has no fields");
+                };
+                let mut used: Vec<String> = Vec::new();
+                for pair in pairs {
+                    let Some(pair) = pair.as_array() else {
+                        bail!("typed object field is not a pair");
+                    };
+                    let name = pair
+                        .first()
+                        .and_then(JsonValue::as_str)
+                        .context("typed object field has no name")?;
+                    let sub = pair.get(1).filter(|value| !value.is_null());
+                    if let Some(value) = properties.get(name).filter(|value| !value.is_undefined()) {
+                        out.push(1);
+                        encode_dynamic(out, sub, value)?;
+                        used.push(name.to_owned());
+                        continue;
+                    }
+                    let candidate = properties.iter().find(|(key, value)| {
+                        !used.contains(key)
+                            && !value.is_undefined()
+                            && matches_schema(sub, value)
+                    });
+                    if let Some((key, value)) = candidate {
+                        out.push(1);
+                        encode_dynamic(out, sub, value)?;
+                        used.push(key.clone());
+                    } else {
+                        out.push(0);
+                    }
+                }
+                return Ok(());
+            }
+            out.push(11);
+            let count = u16::try_from(properties.len()).context("binary payload map is too large")?;
+            out.extend_from_slice(&count.to_le_bytes());
+            let sub = descriptor
+                .and_then(JsonValue::as_array)
+                .filter(|array| array.first().and_then(JsonValue::as_u64) == Some(3))
+                .and_then(|array| array.get(1))
+                .filter(|value| !value.is_null());
+            for (key, value) in properties {
+                encode_dynamic(out, None, &JsValue::String(key.clone()))?;
+                encode_dynamic(out, sub, value)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) -> Result<()> {
+    let tag = node_tag(node)?;
+    if tag == 14 {
+        let inner = node.get(2).context("optional schema node has no inner type")?;
+        let Some(value) = value.filter(|value| !value.is_undefined()) else {
+            out.push(0);
+            return Ok(());
+        };
+        if value.is_null() && node_tag(inner)? != 10 {
+            out.push(0);
+            return Ok(());
+        }
+        out.push(1);
+        return encode_value(out, inner, Some(value));
+    }
+    if tag == 19 {
+        let inner = node.get(2).context("transform schema node has no inner type")?;
+        return encode_value(out, inner, value);
+    }
+    if tag == 10 {
+        let Some(value) = value.filter(|value| !value.is_undefined()) else {
+            bail!("missing dynamic binary value");
+        };
+        let descriptor = node.get(1).filter(|value| !value.is_null());
+        return encode_dynamic(out, descriptor, value);
+    }
+    if tag == 15 {
+        let Some(JsValue::Array(values)) = value else {
+            bail!("binary fixed array field is not an array");
+        };
+        let count = u16::try_from(values.len()).context("binary array is too long")?;
+        out.extend_from_slice(&count.to_le_bytes());
+        let element = node.get(2).context("array schema node has no element type")?;
+        for value in values {
+            encode_value(out, element, Some(value))?;
+        }
+        return Ok(());
+    }
+    if tag == 16 {
+        let entries = node
+            .get(1)
+            .and_then(JsonValue::as_array)
+            .context("object schema node has no entries")?;
+        let object = value.and_then(JsValue::as_object);
+        for entry in entries {
+            let Some(entry) = entry.as_array() else {
+                bail!("object schema entry is not a pair");
+            };
+            let key = entry
+                .first()
+                .and_then(json_key_string)
+                .context("object schema entry has no key")?;
+            let field = entry.get(1).context("object schema entry has no type")?;
+            encode_value(out, field, object.and_then(|object| object.get(&key)))
+                .with_context(|| format!("binary object field {key}"))?;
+        }
+        return Ok(());
+    }
+    if tag == 18 {
+        let Some(value) = value else {
+            bail!("missing union value");
+        };
+        let (discriminant, fields) = match value {
+            JsValue::Array(values) if values.len() == 2 => (
+                values[0]
+                    .as_u64()
+                    .context("union discriminant is not an integer")?,
+                values[1].as_object().context("union fields are not an object")?,
+            ),
+            JsValue::Object(object) => (
+                object
+                    .get("0")
+                    .and_then(JsValue::as_u64)
+                    .context("union object has no discriminant")?,
+                object
+                    .get("1")
+                    .and_then(JsValue::as_object)
+                    .context("union object has no fields")?,
+            ),
+            _ => bail!("union value has an unexpected shape"),
+        };
+        out.push(u8::try_from(discriminant).context("union discriminant out of range")?);
+        let variants = node
+            .get(1)
+            .and_then(JsonValue::as_array)
+            .context("union schema has no variants")?;
+        for variant in variants {
+            let Some(variant) = variant.as_array() else {
+                bail!("union variant is not a pair");
+            };
+            let key = variant
+                .first()
+                .and_then(JsonValue::as_u64)
+                .context("union variant has no discriminant")?;
+            if key != discriminant {
+                continue;
+            }
+            let schema = variant.get(1).context("union variant has no fields")?;
+            if schema.is_number() {
+                return Ok(());
+            }
+            let Some(schema) = schema.as_array() else {
+                bail!("union variant fields are not an array");
+            };
+            for field in schema {
+                let Some(field) = field.as_array() else {
+                    bail!("union field is not a pair");
+                };
+                let field_key = field
+                    .first()
+                    .and_then(json_key_string)
+                    .context("union field has no key")?;
+                let node = field.get(1).context("union field has no type")?;
+                encode_value(out, node, fields.get(&field_key))?;
+            }
+            return Ok(());
+        }
+        bail!("union discriminant {discriminant} has no schema variant");
+    }
+    let Some(value) = value.filter(|value| !value.is_undefined()) else {
+        bail!("missing binary value for primitive type {tag}");
+    };
+    match tag {
+        0 => {
+            let byte = value
+                .as_u64()
+                .context("binary u8 field is not an integer")?;
+            out.push(u8::try_from(byte).context("binary u8 field out of range")?);
+        }
+        1 => {
+            let number = value.as_u64().with_context(|| format!("binary u16 field is not an integer: {value:?}"))?;
+            out.extend_from_slice(&u16::try_from(number)?.to_le_bytes());
+        }
+        2 => {
+            let number = value.as_u64().context("binary u32 field is not an integer")?;
+            out.extend_from_slice(&u32::try_from(number)?.to_le_bytes());
+        }
+        3 => {
+            let number = value.as_u64().context("binary u64 field is not an integer")?;
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        4 => {
+            let number = number_from(value)?;
+            let number = i32::try_from(number as i64).context("binary i32 field out of range")?;
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        5 => out.extend_from_slice(&number_from(value)?.to_le_bytes()),
+        6 => {
+            let flag = match value {
+                JsValue::Bool(value) => *value,
+                JsValue::Number(number) => *number != 0.0,
+                _ => bail!("binary bool field is not boolean"),
+            };
+            out.push(u8::from(flag));
+        }
+        7 => {
+            let text = value.as_str().context("binary string field is not a string")?;
+            write_string(out, text)?;
+        }
+        8 | 12 => {
+            let text = value.as_str().context("binary string field is not a string")?;
+            write_varint(out, text.len());
+            out.extend_from_slice(text.as_bytes());
+        }
+        11 => {
+            let number = value.as_i64().context("binary i64 field is not an integer")?;
+            out.extend_from_slice(&number.to_le_bytes());
+        }
+        _ => bail!("binary schema type {tag} is not supported"),
+    }
+    Ok(())
+}
+
+/// Serializes a JSON-shaped value using one of the binary schemas.
+pub(crate) fn serialize_schema(
+    schema: &JsonValue,
+    value: &JsValue,
+    order: Option<&[usize]>,
+    tag: Option<u8>,
+) -> Result<Vec<u8>> {
+    let values = schema
+        .as_array()
+        .context("binary schema root is not an array")?;
+    ensure!(
+        values.first().and_then(JsonValue::as_u64) == Some(16),
+        "binary schema root is not an object schema"
+    );
+    let entries = values
+        .get(1)
+        .and_then(JsonValue::as_array)
+        .context("binary schema root has no entries")?;
+    let root_tag = match tag {
+        Some(tag) => tag,
+        None => u8::try_from(
+            values
+                .get(2)
+                .and_then(JsonValue::as_u64)
+                .context("binary schema has no root tag")?,
+        )?,
+    };
+    let object = value.as_object().context("binary root value is not an object")?;
+    let mut out = vec![root_tag];
+    if let Some(order) = order {
+        let mut lookup: HashMap<u64, &JsonValue> = HashMap::new();
+        for entry in entries {
+            let entry = entry.as_array().context("schema entry is not a pair")?;
+            let key = entry
+                .first()
+                .and_then(JsonValue::as_u64)
+                .context("ordered schema entry has no numeric key")?;
+            let node = entry.get(1).context("schema entry has no node")?;
+            lookup.insert(key, node);
+        }
+        for key in order {
+            let node = lookup
+                .get(&(*key as u64))
+                .with_context(|| format!("schema order names missing key {key}"))?;
+            encode_value(&mut out, node, object.get(&key.to_string()))
+                .with_context(|| format!("binary root slot {key}"))?;
+        }
+        return Ok(out);
+    }
+    for entry in entries {
+        let entry = entry.as_array().context("schema entry is not a pair")?;
+        let key = entry
+            .first()
+            .and_then(json_key_string)
+            .context("schema entry has no key")?;
+        let node = entry.get(1).context("schema entry has no node")?;
+        encode_value(&mut out, node, object.get(&key))?;
+    }
+    Ok(out)
+}

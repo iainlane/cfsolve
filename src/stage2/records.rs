@@ -179,6 +179,9 @@ pub struct ProbePlan {
     /// their features on first use.
     #[serde(skip)]
     pub(crate) vocabulary: OnceLock<Vocabulary>,
+    /// The response program's binary serializer configuration, when it uses one.
+    #[serde(skip)]
+    pub(crate) serializer: Option<crate::challenge::binary::SecondSerialization>,
 }
 
 impl ProbePlan {
@@ -254,10 +257,138 @@ impl ProbePlan {
                 (self.record_fields.input.clone(), probe.input.clone()),
             ];
             let completion = &self.record_fields.completion;
-            let record = completion.complete(created, fields, &[], started, finished)?;
+            let record = completion
+                .complete(created, fields, &[], started, finished)
+                .with_context(|| {
+                    format!(
+                        "collecting probe {} ({})",
+                        probe.index,
+                        probe.operation
+                            .as_ref()
+                            .map_or("unknown", |operation| operation.kind().as_str())
+                    )
+                })?;
             records.insert(probe.index.to_string(), JsValue::Object(record));
         }
         Ok(records)
+    }
+
+    /// Builds the binary body the response program serializes, or `None` for JSON builds.
+    pub(crate) fn serialize_second(
+        &self,
+        initial: &crate::challenge::binary::InitialSerialization,
+        payload: &Payload,
+        first_payload: &Payload,
+        records: &JsObject,
+        selector_log: Vec<String>,
+        locale: &str,
+        shadow_root: &str,
+        prefix: [u8; 8],
+    ) -> Result<Option<Vec<u8>>> {
+        use crate::challenge::binary::serialize_schema;
+        let Some(serializer) = &self.serializer else {
+            return Ok(None);
+        };
+
+        ensure!(
+            serializer.probes.len() == self.probes.len(),
+            "binary serializers name {} probes for {} probes",
+            serializer.probes.len(),
+            self.probes.len()
+        );
+        let envelope = self.record_fields.names();
+        let mut out = prefix.to_vec();
+        for (probe, schema) in self.probes.iter().zip(&serializer.probes) {
+            let record = records
+                .get(&probe.index.to_string())
+                .and_then(JsValue::as_object)
+                .with_context(|| format!("missing probe {} record", probe.index))?;
+            let fields: Vec<(&str, &JsValue)> = record
+                .iter()
+                .filter(|(name, value)| {
+                    !envelope.contains(&name.as_str()) && !value.is_undefined()
+                })
+                .map(|(name, value)| (name.as_str(), value))
+                .collect();
+            let value = probe_value(schema, &fields, probe.operation.as_ref())?;
+            out.extend(
+                serialize_schema(&schema.schema, &value, None, Some(schema.tag))
+                    .with_context(|| format!("serializing probe {} binary record", probe.index))?,
+            );
+        }
+        let main_value = main_value(
+            &initial.main,
+            &initial.fields,
+            payload,
+            first_payload,
+            shadow_root,
+        )?;
+        out.extend(
+            serialize_schema(
+                &initial.main,
+                &main_value,
+                Some(&serializer.main.order),
+                Some(serializer.main.tag),
+            )
+            .context("serializing main binary payload")?,
+        );
+        let metadata_value = self.metadata_value(records, selector_log, locale)?;
+        out.extend(
+            serialize_schema(
+                &initial.metadata,
+                &metadata_value,
+                Some(&serializer.metadata.order),
+                Some(serializer.metadata.tag),
+            )
+            .context("serializing metadata binary payload")?,
+        );
+        Ok(Some(out))
+    }
+
+    fn metadata_value(
+        &self,
+        records: &JsObject,
+        selector_log: Vec<String>,
+        locale: &str,
+    ) -> Result<JsValue> {
+        let mut counters = JsObject::new();
+        for index in 0..8 {
+            counters.insert(index.to_string(), json!(0));
+        }
+        let mut metadata = JsObject::new();
+        metadata.insert("0".into(), JsValue::Object(counters));
+        metadata.insert(
+            "1".into(),
+            JsValue::Array(selector_log.into_iter().map(JsValue::String).collect()),
+        );
+        metadata.insert("2".into(), json!(false));
+        metadata.insert("3".into(), json!(0));
+        metadata.insert(
+            "4".into(),
+            JsValue::Array(vec![json!(0), JsValue::Object(JsObject::from_iter([("1".into(), json!(0))]))]),
+        );
+        metadata.insert("5".into(), json!(locale));
+        let mut list = Vec::new();
+        let names = &self.record_fields;
+        for probe in &self.probes {
+            let record = records
+                .get(&probe.index.to_string())
+                .and_then(JsValue::as_object)
+                .with_context(|| format!("missing probe {} record", probe.index))?;
+            let mut fields = JsObject::new();
+            fields.insert("0".into(), record.get(&names.token).cloned().context("probe record lacks token")?);
+            fields.insert("1".into(), record.get(&names.input).cloned().context("probe record lacks input")?);
+            fields.insert("2".into(), record.get(&names.completion.started).cloned().context("probe record lacks started")?);
+            fields.insert("3".into(), record.get(&names.completion.finished).cloned().context("probe record lacks finished")?);
+            fields.insert("4".into(), record.get(&names.completion.duration).cloned().context("probe record lacks duration")?);
+            fields.insert("5".into(), record.get(&names.completion.status).cloned().context("probe record lacks status")?);
+            fields.insert("6".into(), record.get(&names.completion.message).cloned().context("probe record lacks message")?);
+            fields.insert("7".into(), json!(false));
+            fields.insert("8".into(), json!(false));
+            list.push(JsValue::Object(fields));
+        }
+        metadata.insert("6".into(), JsValue::Array(list));
+        Ok(JsValue::Object(metadata))
     }
 
     /// Builds the second POST payload from indexed probe `records`, before the sender appends
@@ -289,6 +420,181 @@ impl ProbePlan {
         self.payload
             .assemble(state, document, records, counter, lengths, Some(pending_ms))
     }
+}
+
+
+fn schema_slots(schema: &serde_json::Value) -> Result<Vec<(u64, &serde_json::Value)>> {
+    let entries = schema
+        .as_array()
+        .and_then(|values| values.get(1))
+        .and_then(serde_json::Value::as_array)
+        .context("binary schema has no entries")?;
+    let mut slots = Vec::new();
+    for entry in entries {
+        let entry = entry.as_array().context("binary schema entry is not a pair")?;
+        let key = entry
+            .first()
+            .and_then(serde_json::Value::as_u64)
+            .context("probe schema slot key is not numeric")?;
+        let node = entry.get(1).context("probe schema slot has no node")?;
+        slots.push((key, node));
+    }
+    slots.sort_unstable_by_key(|(key, _)| *key);
+    Ok(slots)
+}
+
+fn node_compat(node: &serde_json::Value, value: &JsValue) -> Option<u32> {
+    let tag = node.get(0).and_then(serde_json::Value::as_u64)?;
+    match tag {
+        14 | 19 => node_compat(node.get(2)?, value),
+        10 => {
+            let descriptor = node.get(1);
+            let typed = descriptor
+                .and_then(serde_json::Value::as_array)
+                .and_then(|array| array.first())
+                .and_then(serde_json::Value::as_u64);
+            match (value, typed) {
+                (JsValue::Null, _) => Some(1),
+                (JsValue::Object(_), Some(2 | 3)) => Some(6),
+                (JsValue::Object(_), None) => Some(3),
+                (JsValue::Object(_), _) => Some(2),
+                (JsValue::Array(_), _) => Some(2),
+                (_, None) => Some(2),
+                _ => Some(1),
+            }
+        }
+        15 => matches!(value, JsValue::Array(_)).then_some(5),
+        16 => matches!(value, JsValue::Object(_)).then_some(5),
+        0..=5 | 11 => matches!(value, JsValue::Number(_)).then_some(4),
+        6 => matches!(value, JsValue::Bool(_)).then_some(4),
+        7 | 8 | 12 => matches!(value, JsValue::String(_)).then_some(4),
+        18 => matches!(value, JsValue::Array(_) | JsValue::Object(_)).then_some(2),
+        _ => Some(1),
+    }
+}
+
+fn best_assignment(
+    fields: &[(&str, &JsValue)],
+    slots: &[(u64, &serde_json::Value)],
+) -> Vec<Option<usize>> {
+    fn recurse(
+        index: usize,
+        min_slot: usize,
+        fields: &[(&str, &JsValue)],
+        slots: &[(u64, &serde_json::Value)],
+        memo: &mut std::collections::HashMap<(usize, usize), Option<(u32, Vec<Option<usize>>)>>,
+    ) -> Option<(u32, Vec<Option<usize>>)> {
+        if index == fields.len() {
+            return Some((0, Vec::new()));
+        }
+        if let Some(cached) = memo.get(&(index, min_slot)) {
+            return cached.clone();
+        }
+        let mut best: Option<(u32, Vec<Option<usize>>)> =
+            recurse(index + 1, min_slot, fields, slots, memo).map(|(score, mut rest)| {
+                rest.insert(0, None);
+                (score, rest)
+            });
+        for slot in min_slot..slots.len() {
+            let Some(compat) = node_compat(slots[slot].1, fields[index].1) else {
+                continue;
+            };
+            if let Some((rest_score, mut rest)) =
+                recurse(index + 1, slot + 1, fields, slots, memo)
+            {
+                let early_bonus = (fields.len() - index) as u32 * 1_000;
+                let score = compat + 100_000 + early_bonus + rest_score;
+                if best.as_ref().is_none_or(|(current, _)| score > *current) {
+                    rest.insert(0, Some(slot));
+                    best = Some((score, rest));
+                }
+            }
+        }
+        memo.insert((index, min_slot), best.clone());
+        best
+    }
+    let mut memo = std::collections::HashMap::new();
+    recurse(0, 0, fields, slots, &mut memo)
+        .map(|(_, mapping)| mapping)
+        .unwrap_or_else(|| vec![None; fields.len()])
+}
+
+fn probe_value(
+    schema: &crate::challenge::binary::SecondSchema,
+    fields: &[(&str, &JsValue)],
+    operation: Option<&crate::stage2::registry::Operation>,
+) -> Result<JsValue> {
+    let slots = schema_slots(&schema.schema)?;
+    if matches!(
+        operation,
+        Some(crate::stage2::registry::Operation::PrivateToken { .. })
+    ) {
+        let order: &[u64] = match fields.len() {
+            0 => &[],
+            1 => &[2],
+            2 => &[2, 3],
+            3 => &[2, 3, 4],
+            4 => &[2, 3, 4, 1],
+            _ => &[2, 3, 4, 5, 1],
+        };
+        let keys: std::collections::HashSet<u64> = slots.iter().map(|(key, _)| *key).collect();
+        let mut object = JsObject::new();
+        for ((_, value), key) in fields.iter().zip(order) {
+            if keys.contains(key) {
+                object.insert(key.to_string(), (*value).clone());
+            }
+        }
+        return Ok(JsValue::Object(object));
+    }
+    let mapping = best_assignment(fields, &slots);
+    let mut object = JsObject::new();
+    for (field, slot) in fields.iter().zip(mapping) {
+        if let Some(slot) = slot {
+            object.insert(slots[slot].0.to_string(), field.1.clone());
+        }
+    }
+    Ok(JsValue::Object(object))
+}
+
+fn main_value(
+    schema: &serde_json::Value,
+    fields: &[String],
+    payload: &Payload,
+    first_payload: &Payload,
+    shadow_root: &str,
+) -> Result<JsValue> {
+    let slots = schema_slots(schema)?;
+    let by_key: std::collections::HashMap<u64, &serde_json::Value> =
+        slots.iter().map(|(key, node)| (*key, *node)).collect();
+    let mut object = JsObject::new();
+    for (index, name) in fields.iter().enumerate().take(58) {
+        let Some(node) = by_key.get(&(index as u64)) else {
+            continue;
+        };
+        let candidate = payload
+            .get(name)
+            .filter(|value| !value.is_undefined() && node_compat(node, value).is_some())
+            .or_else(|| {
+                first_payload
+                    .get(name)
+                    .filter(|value| !value.is_undefined() && node_compat(node, value).is_some())
+            });
+        if index == 55 {
+            object.insert(index.to_string(), json!(shadow_root));
+        } else if let Some(value) = candidate {
+            object.insert(index.to_string(), value.clone());
+        } else if node.get(0).and_then(serde_json::Value::as_u64) == Some(1) {
+            object.insert(index.to_string(), json!(0));
+        } else if node
+            .get(2)
+            .and_then(|inner| inner.get(0))
+            .and_then(serde_json::Value::as_u64)
+            == Some(15)
+        {
+            object.insert(index.to_string(), JsValue::Array(Vec::new()));
+        }
+    }
+    Ok(JsValue::Object(object))
 }
 
 #[cfg(test)]

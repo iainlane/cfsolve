@@ -222,9 +222,11 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
         &discovery.finish,
         &scan.literals(),
     )?;
-    let payload = scan.layout(&record_fields.counter)?;
+    vocabulary.forbid_sessions(&record_fields.names());
+    let payload = scan.layout(&index, &record_fields.counter)?;
     let controller_trace = Trace::recover(source)
         .and_then(|trace| controller_frame(&index, &evidence, trace.push.as_deref()?));
+    let serializer = crate::challenge::binary::read_second(&listing, probes.len())?;
     Ok(Analysis {
         plan: ProbePlan {
             record_fields,
@@ -232,6 +234,7 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
             payload,
             controller_trace,
             vocabulary: OnceLock::from(vocabulary),
+            serializer,
         },
         program_bytes: program.len(),
         instructions: listing.instructions.len(),

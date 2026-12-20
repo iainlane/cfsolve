@@ -78,14 +78,30 @@ fn echo(
 
 /// Finds the closure called by the probe function at `entry` to construct `new Error()`.
 fn calls(index: &Index<'_>, entry: u32) -> Option<ProbeCalls> {
-    index
-        .effects_in(index.function_range(entry)?)
-        .find_map(|(pc, effect)| {
-            let (callee, _) = effect.call()?;
-            let (_, Term::Closure { pc: closure, .. }) = index.dereference(pc, callee)? else {
-                return None;
-            };
-            construction(index, closure)
+    let range = index.function_range(entry)?;
+    if let Some(construct) = index.effects_in(range.clone()).find_map(|(pc, effect)| {
+        let (callee, _) = effect.call()?;
+        let (_, Term::Closure { pc: closure, .. }) = index.dereference(pc, callee)? else {
+            return None;
+        };
+        construction(index, closure)
+    }) {
+        return Some(ProbeCalls { construct });
+    }
+    range
+        .into_iter()
+        .flat_map(|pc| index.listing().instructions.get(&pc))
+        .flat_map(|instruction| instruction.effects())
+        .find_map(|effect| {
+            let mut found = None;
+            effect.visit_terms(&mut |term| {
+                if found.is_none()
+                    && let Term::Closure { pc: closure, .. } = term
+                {
+                    found = construction(index, *closure);
+                }
+            });
+            found
         })
         .map(|construct| ProbeCalls { construct })
 }

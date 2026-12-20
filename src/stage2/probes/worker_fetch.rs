@@ -95,7 +95,13 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let features = strings.features();
     let host = features.iter().find_map(|text| host(text))?;
     let path = features.iter().any(|text| text.contains(PATH));
-    (strings.stores_all(&OUTPUTS) && strings.has_all(&markers) && path).then(|| Fields {
+    if !(strings.has_all(&markers) && path) {
+        return None;
+    }
+    if OUTPUTS.iter().all(|name| strings.has(name)) && !strings.stores_all(&OUTPUTS) {
+        return None;
+    }
+    Some(Fields {
         host: host.to_owned(),
         platform_property: probe.session_name(reference::PLATFORM_OPTION),
         ray_property: probe.session_name(reference::RAY_OPTION),
