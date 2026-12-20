@@ -10,8 +10,8 @@ use num_bigint::BigUint;
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
-    CallExpression, Expression, Function, FunctionBody, IfStatement, ObjectExpression, Statement,
-    VariableDeclarator,
+    CallExpression, Expression, Function, FunctionBody, IfStatement, MemberExpression,
+    ObjectExpression, Statement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::ScopeFlags;
@@ -140,13 +140,14 @@ impl<'source> PreparedSession<'source> {
             encoders: BTreeSet::new(),
             programs: BTreeMap::new(),
             templates: Vec::new(),
+            objects: BTreeMap::new(),
         };
         components.visit_program(script.program);
+        let templates = components.templates();
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
-        let payload_fields =
-            candidates::exactly_one(components.templates, "first payload template")??;
+        let payload_fields = candidates::exactly_one(templates, "first payload template")??;
 
         // The encoder assignment may be a standalone statement or part of a sequence or chain.
         // Search within IIFE statements without entering their nested functions.
@@ -517,6 +518,64 @@ impl<'a> Visit<'a> for Calls<'a> {
     }
 }
 
+/// Matches a property set on the payload object through the script's runtime API, as
+/// `EH(object, "key", value)` or `api[6](object, "key", value)`.
+fn property_assignment<'b, 'a>(
+    script: Script<'a>,
+    call: &'b CallExpression<'a>,
+) -> Option<(
+    &'b oxc::ast::ast::IdentifierReference<'a>,
+    &'a str,
+    &'b Expression<'a>,
+)> {
+    let [target, key, value] = call.arguments.as_slice() else {
+        return None;
+    };
+    let Expression::Identifier(target) = ast::argument_expression(target) else {
+        return None;
+    };
+    let key = ast::static_str(ast::argument_expression(key))?;
+    let value = ast::argument_expression(value);
+    if !is_property_setter(script, &call.callee) {
+        return None;
+    }
+    Some((target, key, value))
+}
+
+fn is_property_setter<'a>(script: Script<'a>, callee: &Expression<'a>) -> bool {
+    let callee = callee.without_parentheses();
+    let setter_index = |member: &MemberExpression<'a>| {
+        matches!(member, MemberExpression::ComputedMemberExpression(member)
+            if ast::number(&member.expression) == Some(6.0))
+    };
+    match callee {
+        Expression::Identifier(name) => {
+            if name.name == "EH" {
+                return true;
+            }
+            script.symbol(name).is_some_and(|symbol| {
+                let declaration = script.scoping.symbol_declaration(symbol);
+                let AstKind::Function(function) = script.nodes.kind(declaration) else {
+                    return false;
+                };
+                function
+                    .body
+                    .as_deref()
+                    .and_then(|body| match body.statements.as_slice() {
+                        [Statement::ReturnStatement(returned)] => returned.argument.as_ref(),
+                        _ => None,
+                    })
+                    .and_then(|returned| match returned {
+                        Expression::CallExpression(call) => call.callee.as_member_expression(),
+                        _ => None,
+                    })
+                    .is_some_and(setter_index)
+            })
+        }
+        callee => callee.as_member_expression().is_some_and(setter_index),
+    }
+}
+
 /// Collects components for [`PreparedSession::try_new`].
 struct Components<'session, 'a> {
     script: Script<'a>,
@@ -529,10 +588,45 @@ struct Components<'session, 'a> {
     /// Orchestrators may repeat a program for different startup paths.
     programs: BTreeMap<String, String>,
     templates: Vec<Result<Vec<Field>>>,
+    /// Property sets on objects the script builds through its runtime API, keyed by the target
+    /// variable.
+    objects: BTreeMap<Binding<'a>, ObjectFields>,
+}
+
+struct ObjectFields {
+    fields: Vec<Result<Field>>,
+    matching: bool,
+}
+
+impl Components<'_, '_> {
+    fn templates(&mut self) -> Vec<Result<Vec<Field>>> {
+        let mut templates = std::mem::take(&mut self.templates);
+        for object in std::mem::take(&mut self.objects).into_values() {
+            if object.matching && object.fields.len() > source::PAYLOAD_FIELDS {
+                templates.push(object.fields.into_iter().collect::<Result<Vec<_>>>());
+            }
+        }
+        templates
+    }
 }
 
 impl<'a> Visit<'a> for Components<'_, 'a> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+        if let Some((target, key, value)) = property_assignment(self.script, call) {
+            let entry = self
+                .objects
+                .entry(self.script.binding(target))
+                .or_insert(ObjectFields {
+                    fields: Vec::new(),
+                    matching: false,
+                });
+            entry.matching |= source::matches_challenge_option(self.options, value);
+            let text = self.script.text(value).to_owned();
+            let bootstrap = expression::static_value(self.script, value, self.options);
+            entry
+                .fields
+                .push(Field::parse(key.to_owned(), text, bootstrap));
+        }
         if vm::calls_runner(call, &self.runner)
             && let Some(program) = call
                 .arguments
