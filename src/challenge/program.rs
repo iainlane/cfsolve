@@ -62,6 +62,16 @@ pub struct ExtractedProgram {
 }
 
 impl ExtractedProgram {
+    /// Returns the initial field name at `index`, when the build has a binary field table.
+    #[must_use]
+    pub(crate) fn initial_field(&self, index: usize) -> Option<&str> {
+        self.initial_serialization
+            .as_ref()?
+            .fields
+            .get(index)
+            .map(String::as_str)
+    }
+
     /// Creates a session encoder with a fresh random seed and the payload's binary field
     /// layout when the build uses the binary payload format.
     pub fn session_encoder(&self, state: &ScriptState) -> Result<SessionEncoder> {

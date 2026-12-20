@@ -307,6 +307,7 @@ pub(crate) struct InitialSerialization {
 use std::collections::HashMap;
 
 use serde_json::Value as JsonValue;
+
 use crate::vm::{Constant, Effect, Listing, Term};
 
 #[derive(Clone, Debug)]
@@ -373,10 +374,7 @@ fn eval_simple(
             .get(register)
             .cloned()
             .unwrap_or(SimpleValue::Unknown),
-        Term::Temp(index) => temps
-            .get(*index)
-            .cloned()
-            .unwrap_or(SimpleValue::Unknown),
+        Term::Temp(index) => temps.get(*index).cloned().unwrap_or(SimpleValue::Unknown),
         Term::Call {
             callee,
             this: None,
@@ -413,9 +411,10 @@ fn eval_simple(
                 eval_simple(right, registers, temps, containers),
             );
             match (left, right) {
-                (SimpleValue::Scalar(JsValue::Number(a)), SimpleValue::Scalar(JsValue::Number(b))) => {
-                    SimpleValue::Scalar(JsValue::Number(a + b))
-                }
+                (
+                    SimpleValue::Scalar(JsValue::Number(a)),
+                    SimpleValue::Scalar(JsValue::Number(b)),
+                ) => SimpleValue::Scalar(JsValue::Number(a + b)),
                 _ => SimpleValue::Unknown,
             }
         }
@@ -456,11 +455,7 @@ fn scan_containers(listing: &Listing) -> Containers {
                     let value = eval_simple(term, &registers, &temps, &mut containers);
                     registers.insert(*register, value);
                 }
-                Effect::SetProperty {
-                    object,
-                    key,
-                    value,
-                } => {
+                Effect::SetProperty { object, key, value } => {
                     let object = eval_simple(object, &registers, &temps, &mut containers);
                     let SimpleValue::Container(id) = object else {
                         continue;
@@ -575,7 +570,8 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
         let mut names = Vec::with_capacity(map.len());
         let mut ok = true;
         for index in 0..map.len() {
-            let Some(SimpleValue::Scalar(JsValue::String(name))) = map.get(&index.to_string()) else {
+            let Some(SimpleValue::Scalar(JsValue::String(name))) = map.get(&index.to_string())
+            else {
                 ok = false;
                 break;
             };
@@ -598,7 +594,11 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
 }
 
 fn owner_functions(listing: &Listing) -> Vec<u32> {
-    let mut functions: Vec<u32> = listing.functions.iter().map(|function| function.pc).collect();
+    let mut functions: Vec<u32> = listing
+        .functions
+        .iter()
+        .map(|function| function.pc)
+        .collect();
     functions.sort_unstable();
     functions.dedup();
     functions
@@ -622,7 +622,10 @@ fn string_constants(term: &Term, out: &mut Vec<String>) {
 }
 
 /// Recovers per-probe schemas and the main/metadata serializers from a response program.
-pub(crate) fn read_second(listing: &Listing, probe_count: usize) -> Result<Option<SecondSerialization>> {
+pub(crate) fn read_second(
+    listing: &Listing,
+    probe_count: usize,
+) -> Result<Option<SecondSerialization>> {
     let functions = owner_functions(listing);
     let mut wrappers: HashMap<u32, SecondSchema> = HashMap::new();
     for instruction in listing.instructions.values() {
@@ -744,9 +747,10 @@ fn node_tag(node: &JsonValue) -> Result<u64> {
 }
 
 fn number_from(value: &JsValue) -> Result<f64> {
-    value.as_f64().context("binary payload number field is not a number")
+    value
+        .as_f64()
+        .context("binary payload number field is not a number")
 }
-
 
 fn write_varint(out: &mut Vec<u8>, mut value: usize) {
     loop {
@@ -794,7 +798,11 @@ fn matches_schema(descriptor: Option<&JsonValue>, value: &JsValue) -> bool {
     }
 }
 
-fn encode_dynamic(out: &mut Vec<u8>, descriptor: Option<&JsonValue>, value: &JsValue) -> Result<()> {
+fn encode_dynamic(
+    out: &mut Vec<u8>,
+    descriptor: Option<&JsonValue>,
+    value: &JsValue,
+) -> Result<()> {
     match value {
         JsValue::Undefined => bail!("undefined binary dynamic value"),
         JsValue::Null => {
@@ -873,16 +881,15 @@ fn encode_dynamic(out: &mut Vec<u8>, descriptor: Option<&JsonValue>, value: &JsV
                         .and_then(JsonValue::as_str)
                         .context("typed object field has no name")?;
                     let sub = pair.get(1).filter(|value| !value.is_null());
-                    if let Some(value) = properties.get(name).filter(|value| !value.is_undefined()) {
+                    if let Some(value) = properties.get(name).filter(|value| !value.is_undefined())
+                    {
                         out.push(1);
                         encode_dynamic(out, sub, value)?;
                         used.push(name.to_owned());
                         continue;
                     }
                     let candidate = properties.iter().find(|(key, value)| {
-                        !used.contains(key)
-                            && !value.is_undefined()
-                            && matches_schema(sub, value)
+                        !used.contains(key) && !value.is_undefined() && matches_schema(sub, value)
                     });
                     if let Some((key, value)) = candidate {
                         out.push(1);
@@ -895,7 +902,8 @@ fn encode_dynamic(out: &mut Vec<u8>, descriptor: Option<&JsonValue>, value: &JsV
                 return Ok(());
             }
             out.push(11);
-            let count = u16::try_from(properties.len()).context("binary payload map is too large")?;
+            let count =
+                u16::try_from(properties.len()).context("binary payload map is too large")?;
             out.extend_from_slice(&count.to_le_bytes());
             let sub = descriptor
                 .and_then(JsonValue::as_array)
@@ -914,7 +922,9 @@ fn encode_dynamic(out: &mut Vec<u8>, descriptor: Option<&JsonValue>, value: &JsV
 fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) -> Result<()> {
     let tag = node_tag(node)?;
     if tag == 14 {
-        let inner = node.get(2).context("optional schema node has no inner type")?;
+        let inner = node
+            .get(2)
+            .context("optional schema node has no inner type")?;
         let Some(value) = value.filter(|value| !value.is_undefined()) else {
             out.push(0);
             return Ok(());
@@ -927,7 +937,9 @@ fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) ->
         return encode_value(out, inner, Some(value));
     }
     if tag == 19 {
-        let inner = node.get(2).context("transform schema node has no inner type")?;
+        let inner = node
+            .get(2)
+            .context("transform schema node has no inner type")?;
         return encode_value(out, inner, value);
     }
     if tag == 10 {
@@ -943,7 +955,9 @@ fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) ->
         };
         let count = u16::try_from(values.len()).context("binary array is too long")?;
         out.extend_from_slice(&count.to_le_bytes());
-        let element = node.get(2).context("array schema node has no element type")?;
+        let element = node
+            .get(2)
+            .context("array schema node has no element type")?;
         for value in values {
             encode_value(out, element, Some(value))?;
         }
@@ -978,7 +992,9 @@ fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) ->
                 values[0]
                     .as_u64()
                     .context("union discriminant is not an integer")?,
-                values[1].as_object().context("union fields are not an object")?,
+                values[1]
+                    .as_object()
+                    .context("union fields are not an object")?,
             ),
             JsValue::Object(object) => (
                 object
@@ -1041,15 +1057,21 @@ fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) ->
             out.push(u8::try_from(byte).context("binary u8 field out of range")?);
         }
         1 => {
-            let number = value.as_u64().with_context(|| format!("binary u16 field is not an integer: {value:?}"))?;
+            let number = value
+                .as_u64()
+                .with_context(|| format!("binary u16 field is not an integer: {value:?}"))?;
             out.extend_from_slice(&u16::try_from(number)?.to_le_bytes());
         }
         2 => {
-            let number = value.as_u64().context("binary u32 field is not an integer")?;
+            let number = value
+                .as_u64()
+                .context("binary u32 field is not an integer")?;
             out.extend_from_slice(&u32::try_from(number)?.to_le_bytes());
         }
         3 => {
-            let number = value.as_u64().context("binary u64 field is not an integer")?;
+            let number = value
+                .as_u64()
+                .context("binary u64 field is not an integer")?;
             out.extend_from_slice(&number.to_le_bytes());
         }
         4 => {
@@ -1067,16 +1089,22 @@ fn encode_value(out: &mut Vec<u8>, node: &JsonValue, value: Option<&JsValue>) ->
             out.push(u8::from(flag));
         }
         7 => {
-            let text = value.as_str().context("binary string field is not a string")?;
+            let text = value
+                .as_str()
+                .context("binary string field is not a string")?;
             write_string(out, text)?;
         }
         8 | 12 => {
-            let text = value.as_str().context("binary string field is not a string")?;
+            let text = value
+                .as_str()
+                .context("binary string field is not a string")?;
             write_varint(out, text.len());
             out.extend_from_slice(text.as_bytes());
         }
         11 => {
-            let number = value.as_i64().context("binary i64 field is not an integer")?;
+            let number = value
+                .as_i64()
+                .context("binary i64 field is not an integer")?;
             out.extend_from_slice(&number.to_le_bytes());
         }
         _ => bail!("binary schema type {tag} is not supported"),
@@ -1111,7 +1139,9 @@ pub(crate) fn serialize_schema(
                 .context("binary schema has no root tag")?,
         )?,
     };
-    let object = value.as_object().context("binary root value is not an object")?;
+    let object = value
+        .as_object()
+        .context("binary root value is not an object")?;
     let mut out = vec![root_tag];
     if let Some(order) = order {
         let mut lookup: HashMap<u64, &JsonValue> = HashMap::new();
@@ -1140,7 +1170,8 @@ pub(crate) fn serialize_schema(
             .and_then(json_key_string)
             .context("schema entry has no key")?;
         let node = entry.get(1).context("schema entry has no node")?;
-        encode_value(&mut out, node, object.get(&key))?;
+        encode_value(&mut out, node, object.get(&key))
+            .with_context(|| format!("binary root slot {key}"))?;
     }
     Ok(out)
 }

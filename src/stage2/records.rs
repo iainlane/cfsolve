@@ -263,7 +263,8 @@ impl ProbePlan {
                     format!(
                         "collecting probe {} ({})",
                         probe.index,
-                        probe.operation
+                        probe
+                            .operation
                             .as_ref()
                             .map_or("unknown", |operation| operation.kind().as_str())
                     )
@@ -283,6 +284,9 @@ impl ProbePlan {
         selector_log: Vec<String>,
         locale: &str,
         shadow_root: &str,
+        elapsed_ms: i64,
+        trace_id: &str,
+        session_id: &str,
         prefix: [u8; 8],
     ) -> Result<Option<Vec<u8>>> {
         use crate::challenge::binary::serialize_schema;
@@ -305,12 +309,12 @@ impl ProbePlan {
                 .with_context(|| format!("missing probe {} record", probe.index))?;
             let fields: Vec<(&str, &JsValue)> = record
                 .iter()
-                .filter(|(name, value)| {
-                    !envelope.contains(&name.as_str()) && !value.is_undefined()
-                })
+                .filter(|(name, value)| !envelope.contains(&name.as_str()) && !value.is_undefined())
                 .map(|(name, value)| (name.as_str(), value))
                 .collect();
             let value = probe_value(schema, &fields, probe.operation.as_ref())?;
+            let value = rename_nested(value, self.vocabulary(), probe.position());
+            let value = align_to_schema(&schema.schema, value);
             out.extend(
                 serialize_schema(&schema.schema, &value, None, Some(schema.tag))
                     .with_context(|| format!("serializing probe {} binary record", probe.index))?,
@@ -322,6 +326,9 @@ impl ProbePlan {
             payload,
             first_payload,
             shadow_root,
+            elapsed_ms,
+            trace_id,
+            session_id,
         )?;
         out.extend(
             serialize_schema(
@@ -365,7 +372,10 @@ impl ProbePlan {
         metadata.insert("3".into(), json!(0));
         metadata.insert(
             "4".into(),
-            JsValue::Array(vec![json!(0), JsValue::Object(JsObject::from_iter([("1".into(), json!(0))]))]),
+            JsValue::Array(vec![
+                json!(0),
+                JsValue::Object(JsObject::from_iter([("1".into(), json!(0))])),
+            ]),
         );
         metadata.insert("5".into(), json!(locale));
         let mut list = Vec::new();
@@ -376,13 +386,55 @@ impl ProbePlan {
                 .and_then(JsValue::as_object)
                 .with_context(|| format!("missing probe {} record", probe.index))?;
             let mut fields = JsObject::new();
-            fields.insert("0".into(), record.get(&names.token).cloned().context("probe record lacks token")?);
-            fields.insert("1".into(), record.get(&names.input).cloned().context("probe record lacks input")?);
-            fields.insert("2".into(), record.get(&names.completion.started).cloned().context("probe record lacks started")?);
-            fields.insert("3".into(), record.get(&names.completion.finished).cloned().context("probe record lacks finished")?);
-            fields.insert("4".into(), record.get(&names.completion.duration).cloned().context("probe record lacks duration")?);
-            fields.insert("5".into(), record.get(&names.completion.status).cloned().context("probe record lacks status")?);
-            fields.insert("6".into(), record.get(&names.completion.message).cloned().context("probe record lacks message")?);
+            fields.insert(
+                "0".into(),
+                record
+                    .get(&names.token)
+                    .cloned()
+                    .context("probe record lacks token")?,
+            );
+            fields.insert(
+                "1".into(),
+                record
+                    .get(&names.input)
+                    .cloned()
+                    .context("probe record lacks input")?,
+            );
+            fields.insert(
+                "2".into(),
+                record
+                    .get(&names.completion.started)
+                    .cloned()
+                    .context("probe record lacks started")?,
+            );
+            fields.insert(
+                "3".into(),
+                record
+                    .get(&names.completion.finished)
+                    .cloned()
+                    .context("probe record lacks finished")?,
+            );
+            fields.insert(
+                "4".into(),
+                record
+                    .get(&names.completion.duration)
+                    .cloned()
+                    .context("probe record lacks duration")?,
+            );
+            fields.insert(
+                "5".into(),
+                record
+                    .get(&names.completion.status)
+                    .cloned()
+                    .context("probe record lacks status")?,
+            );
+            fields.insert(
+                "6".into(),
+                record
+                    .get(&names.completion.message)
+                    .cloned()
+                    .context("probe record lacks message")?,
+            );
             fields.insert("7".into(), json!(false));
             fields.insert("8".into(), json!(false));
             list.push(JsValue::Object(fields));
@@ -422,7 +474,6 @@ impl ProbePlan {
     }
 }
 
-
 fn schema_slots(schema: &serde_json::Value) -> Result<Vec<(u64, &serde_json::Value)>> {
     let entries = schema
         .as_array()
@@ -431,7 +482,9 @@ fn schema_slots(schema: &serde_json::Value) -> Result<Vec<(u64, &serde_json::Val
         .context("binary schema has no entries")?;
     let mut slots = Vec::new();
     for entry in entries {
-        let entry = entry.as_array().context("binary schema entry is not a pair")?;
+        let entry = entry
+            .as_array()
+            .context("binary schema entry is not a pair")?;
         let key = entry
             .first()
             .and_then(serde_json::Value::as_u64)
@@ -499,8 +552,7 @@ fn best_assignment(
             let Some(compat) = node_compat(slots[slot].1, fields[index].1) else {
                 continue;
             };
-            if let Some((rest_score, mut rest)) =
-                recurse(index + 1, slot + 1, fields, slots, memo)
+            if let Some((rest_score, mut rest)) = recurse(index + 1, slot + 1, fields, slots, memo)
             {
                 let early_bonus = (fields.len() - index) as u32 * 1_000;
                 let score = compat + 100_000 + early_bonus + rest_score;
@@ -525,6 +577,85 @@ fn probe_value(
     operation: Option<&crate::stage2::registry::Operation>,
 ) -> Result<JsValue> {
     let slots = schema_slots(&schema.schema)?;
+    if let Some(crate::stage2::registry::Operation::ParentInfo { fields: parent }) = operation {
+        if !parent.slots.is_empty() {
+            let mut object = JsObject::new();
+            for (name, value) in fields {
+                if let Some(slot) = parent.slots.get(*name) {
+                    object.insert(slot.to_string(), (*value).clone());
+                }
+            }
+            return Ok(JsValue::Object(object));
+        }
+    }
+    let keys: std::collections::HashSet<u64> = slots.iter().map(|(key, _)| *key).collect();
+    let numeric_fields = !fields.is_empty()
+        && fields
+            .iter()
+            .all(|(name, _)| name.parse::<u64>().is_ok_and(|key| keys.contains(&key)));
+    if numeric_fields {
+        let mut object = JsObject::new();
+        for (name, value) in fields {
+            object.insert((*name).to_owned(), (*value).clone());
+        }
+        return Ok(JsValue::Object(object));
+    }
+    if matches!(
+        operation,
+        Some(crate::stage2::registry::Operation::Media { .. })
+    ) {
+        use crate::stage2::reference::{
+            MEDIA_CANDIDATES, MEDIA_CODECS, MEDIA_DATA_CHANNEL, MEDIA_ELAPSED,
+            MEDIA_FIRST_CANDIDATE, MEDIA_ICE_STATE, MEDIA_PRIOR_COUNT, MEDIA_REUSED, MEDIA_SDP,
+            MEDIA_STATE, MEDIA_SUPPORT,
+        };
+        let mapping = [
+            (MEDIA_STATE, 0),
+            (MEDIA_CODECS, 2),
+            (MEDIA_DATA_CHANNEL, 7),
+            (MEDIA_CANDIDATES, 8),
+            (MEDIA_SDP, 9),
+            (MEDIA_SUPPORT, 10),
+            (MEDIA_REUSED, 11),
+            (MEDIA_PRIOR_COUNT, 12),
+            (MEDIA_FIRST_CANDIDATE, 13),
+            (MEDIA_ELAPSED, 14),
+            (MEDIA_ICE_STATE, 15),
+        ];
+        let mut object = JsObject::new();
+        for (name, value) in fields {
+            if let Some((_, slot)) = mapping.iter().find(|(field, _)| *field == *name) {
+                object.insert(slot.to_string(), (*value).clone());
+            }
+        }
+        if keys.contains(&7) && keys.contains(&11) && keys.contains(&16) {
+            object.entry("16".into()).or_insert_with(|| json!(true));
+        }
+        return Ok(JsValue::Object(object));
+    }
+    if matches!(
+        operation,
+        Some(crate::stage2::registry::Operation::Image { .. })
+    ) {
+        let mut object = JsObject::new();
+        for (name, value) in fields {
+            let slot = match *name {
+                crate::stage2::reference::IMAGE_WIDTH if keys.contains(&0) => Some(0),
+                crate::stage2::reference::IMAGE_HEIGHT if keys.contains(&1) => Some(1),
+                crate::stage2::reference::IMAGE_TIMESTAMP if keys.contains(&2) => Some(2),
+                _ => None,
+            };
+            if let Some(slot) = slot {
+                object.insert(slot.to_string(), (*value).clone());
+            }
+        }
+        if keys.contains(&3) {
+            object
+                .entry("3".to_owned())
+                .or_insert_with(|| JsValue::Array(Vec::new()));
+        }
+        return Ok(JsValue::Object(object));
+    }
     if matches!(
         operation,
         Some(crate::stage2::registry::Operation::PrivateToken { .. })
@@ -537,7 +668,6 @@ fn probe_value(
             4 => &[2, 3, 4, 1],
             _ => &[2, 3, 4, 5, 1],
         };
-        let keys: std::collections::HashSet<u64> = slots.iter().map(|(key, _)| *key).collect();
         let mut object = JsObject::new();
         for ((_, value), key) in fields.iter().zip(order) {
             if keys.contains(key) {
@@ -556,12 +686,258 @@ fn probe_value(
     Ok(JsValue::Object(object))
 }
 
+fn rename_nested(value: JsValue, vocabulary: &Vocabulary, index: usize) -> JsValue {
+    match value {
+        JsValue::Object(object) => {
+            let mut renamed = JsObject::new();
+            for (key, value) in object {
+                let target = vocabulary.to_session(index, &key).to_owned();
+                renamed.insert(target, rename_nested(value, vocabulary, index));
+            }
+            JsValue::Object(renamed)
+        }
+        JsValue::Array(values) => JsValue::Array(
+            values
+                .into_iter()
+                .map(|value| rename_nested(value, vocabulary, index))
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+fn align_to_schema(schema: &serde_json::Value, value: JsValue) -> JsValue {
+    let Some(entries) = schema.get(1).and_then(serde_json::Value::as_array) else {
+        return value;
+    };
+    let Some(object) = value.as_object() else {
+        return value;
+    };
+    let mut nodes = std::collections::HashMap::new();
+    for entry in entries {
+        if let (Some(key), Some(node)) = (
+            entry.get(0).and_then(serde_json::Value::as_u64),
+            entry.get(1),
+        ) {
+            nodes.insert(key.to_string(), node);
+        }
+    }
+    let mut out = JsObject::new();
+    for (key, value) in object {
+        let aligned = nodes
+            .get(key)
+            .map_or(value.clone(), |node| align_node(node, value.clone()));
+        out.insert(key.clone(), aligned);
+    }
+    JsValue::Object(out)
+}
+
+fn unwrap_node(mut node: &serde_json::Value) -> &serde_json::Value {
+    loop {
+        let tag = node.get(0).and_then(serde_json::Value::as_u64);
+        if !matches!(tag, Some(14 | 19)) {
+            return node;
+        }
+        let Some(inner) = node.get(2) else {
+            return node;
+        };
+        node = inner;
+    }
+}
+
+fn node_accepts(node: &serde_json::Value, value: &JsValue) -> bool {
+    let node = unwrap_node(node);
+    let tag = node.get(0).and_then(serde_json::Value::as_u64);
+    match tag {
+        Some(0..=5 | 11) => matches!(value, JsValue::Number(_)),
+        Some(6) => matches!(value, JsValue::Bool(_)),
+        Some(7 | 8 | 12) => matches!(value, JsValue::String(_)),
+        Some(15) | Some(10)
+            if node
+                .get(1)
+                .and_then(|d| d.get(0))
+                .and_then(serde_json::Value::as_u64)
+                == Some(0) =>
+        {
+            matches!(value, JsValue::Array(_))
+        }
+        Some(10)
+            if node
+                .get(1)
+                .and_then(|d| d.get(0))
+                .and_then(serde_json::Value::as_u64)
+                == Some(2) =>
+        {
+            matches!(value, JsValue::Object(_))
+        }
+        Some(10) => true,
+        Some(16 | 18) => matches!(value, JsValue::Object(_) | JsValue::Array(_)),
+        _ => true,
+    }
+}
+
+fn align_node(node: &serde_json::Value, value: JsValue) -> JsValue {
+    let node = unwrap_node(node);
+    let tag = node.get(0).and_then(serde_json::Value::as_u64);
+    match tag {
+        Some(10) => align_dynamic(node.get(1), value),
+        Some(15) => {
+            let Some(inner) = node.get(2) else {
+                return value;
+            };
+            match value {
+                JsValue::Array(values) => JsValue::Array(
+                    values
+                        .into_iter()
+                        .map(|item| align_node(inner, item))
+                        .collect(),
+                ),
+                other => other,
+            }
+        }
+        Some(16) => {
+            let Some(fields) = node.get(1).and_then(serde_json::Value::as_array) else {
+                return value;
+            };
+            match value {
+                JsValue::Object(object) => {
+                    let mut out = JsObject::new();
+                    for (key, item) in object {
+                        let aligned = fields
+                            .iter()
+                            .find(|entry| {
+                                entry
+                                    .get(0)
+                                    .and_then(|k| {
+                                        k.as_u64()
+                                            .map(|n| n.to_string())
+                                            .or_else(|| k.as_str().map(str::to_owned))
+                                    })
+                                    .is_some_and(|name| name == key)
+                            })
+                            .and_then(|entry| entry.get(1))
+                            .map_or(item.clone(), |inner| align_node(inner, item));
+                        out.insert(key, aligned);
+                    }
+                    JsValue::Object(out)
+                }
+                other => other,
+            }
+        }
+        _ => value,
+    }
+}
+
+fn align_dynamic(descriptor: Option<&serde_json::Value>, value: JsValue) -> JsValue {
+    let Some(descriptor) = descriptor.and_then(serde_json::Value::as_array) else {
+        return value;
+    };
+    match descriptor.first().and_then(serde_json::Value::as_u64) {
+        Some(0) => {
+            let Some(inner) = descriptor.get(1) else {
+                return value;
+            };
+            match value {
+                JsValue::Array(values) => JsValue::Array(
+                    values
+                        .into_iter()
+                        .map(|item| align_node(inner, item))
+                        .collect(),
+                ),
+                other => other,
+            }
+        }
+        Some(2) => {
+            let Some(fields) = descriptor.get(1).and_then(serde_json::Value::as_array) else {
+                return value;
+            };
+            let JsValue::Object(object) = value else {
+                return value;
+            };
+            let mut out = JsObject::new();
+            if fields.len() == object.len() {
+                for (field, (_, item)) in fields.iter().zip(object) {
+                    let Some(name) = field.get(0).and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    let aligned = field
+                        .get(1)
+                        .map_or(item.clone(), |node| align_node(node, item));
+                    out.insert(name.to_owned(), aligned);
+                }
+                return JsValue::Object(out);
+            }
+            let named: std::collections::HashSet<&str> = fields
+                .iter()
+                .filter_map(|field| field.get(0).and_then(serde_json::Value::as_str))
+                .collect();
+            if object.keys().all(|key| named.contains(key.as_str())) {
+                let mut existing = object;
+                for field in fields {
+                    let Some(name) = field.get(0).and_then(serde_json::Value::as_str) else {
+                        continue;
+                    };
+                    if let Some((_, item)) = existing.shift_remove_entry(name) {
+                        let aligned = field
+                            .get(1)
+                            .map_or(item.clone(), |node| align_node(node, item));
+                        out.insert(name.to_owned(), aligned);
+                    }
+                }
+                return JsValue::Object(out);
+            }
+            let items: Vec<(String, JsValue)> = object.into_iter().collect();
+            let mut cursor = 0;
+            for field in fields {
+                if cursor >= items.len() {
+                    break;
+                }
+                let Some(name) = field.get(0).and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let Some(inner) = field.get(1) else {
+                    let (_, item) = &items[cursor];
+                    out.insert(name.to_owned(), item.clone());
+                    cursor += 1;
+                    continue;
+                };
+                if node_accepts(inner, &items[cursor].1) {
+                    let (_, item) = items[cursor].clone();
+                    out.insert(name.to_owned(), align_node(inner, item));
+                    cursor += 1;
+                }
+            }
+            JsValue::Object(out)
+        }
+        _ => value,
+    }
+}
+
+fn decode_packed_json(value: &JsValue) -> Option<JsValue> {
+    let text = value.as_str()?;
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 || bytes[0] != 0 {
+        return None;
+    }
+    let length = usize::from(bytes[1]);
+    if length == 0 || bytes.len() < 2 + length || bytes[2 + length..].iter().any(|byte| *byte != 0)
+    {
+        return None;
+    }
+    let body = std::str::from_utf8(&bytes[2..2 + length]).ok()?;
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    Some(JsValue::from(parsed))
+}
+
 fn main_value(
     schema: &serde_json::Value,
     fields: &[String],
     payload: &Payload,
     first_payload: &Payload,
     shadow_root: &str,
+    elapsed_ms: i64,
+    trace_id: &str,
+    session_id: &str,
 ) -> Result<JsValue> {
     let slots = schema_slots(schema)?;
     let by_key: std::collections::HashMap<u64, &serde_json::Value> =
@@ -571,16 +947,33 @@ fn main_value(
         let Some(node) = by_key.get(&(index as u64)) else {
             continue;
         };
-        let candidate = payload
+        let payload_value = payload.get(name).and_then(|value| {
+            if !value.is_undefined() && node_compat(node, value).is_some() {
+                return Some(value.clone());
+            }
+            decode_packed_json(value).filter(|decoded| node_compat(node, decoded).is_some())
+        });
+        let from_payload = payload_value.as_ref();
+        let from_first = first_payload
             .get(name)
-            .filter(|value| !value.is_undefined() && node_compat(node, value).is_some())
-            .or_else(|| {
-                first_payload
-                    .get(name)
-                    .filter(|value| !value.is_undefined() && node_compat(node, value).is_some())
-            });
+            .filter(|value| !value.is_undefined() && node_compat(node, value).is_some());
+        let candidate = if index == 1 || index == 38 {
+            from_first.or(from_payload)
+        } else {
+            from_payload
+        };
         if index == 55 {
             object.insert(index.to_string(), json!(shadow_root));
+        } else if index == 16 {
+            object.insert(index.to_string(), json!(trace_id));
+        } else if index == 39 {
+            object.insert(index.to_string(), json!(session_id));
+        } else if index == 46 {
+            object.insert(index.to_string(), json!(21));
+        } else if index == 52 {
+            object.insert(index.to_string(), json!(0));
+        } else if index == 45 {
+            object.insert(index.to_string(), json!(elapsed_ms.max(0)));
         } else if let Some(value) = candidate {
             object.insert(index.to_string(), value.clone());
         } else if node.get(0).and_then(serde_json::Value::as_u64) == Some(1) {

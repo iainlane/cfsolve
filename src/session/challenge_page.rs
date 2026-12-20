@@ -297,7 +297,11 @@ impl OrchestratorSession {
             request: &self.request,
             encoder: &self.encoder,
         };
-        let submission = Submission { plaintext, body: None, send_at };
+        let submission = Submission {
+            plaintext,
+            body: None,
+            send_at,
+        };
         let returned = channel.submit(&submission, Stage::Clearance).await?;
         let listing = self.source.disassemble(&returned.program)?;
         let form = Form::recover(&listing).context("reading the clearance program")?;

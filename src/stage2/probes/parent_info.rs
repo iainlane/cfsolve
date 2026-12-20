@@ -29,6 +29,9 @@ const MINIMUM_READS: usize = 20;
 pub struct Fields {
     /// Each output field and what it holds, in the order the probe writes them.
     pub reads: IndexMap<String, Read>,
+    /// Field name to payload slot index, recovered from the key table.
+    #[serde(default)]
+    pub slots: IndexMap<String, usize>,
 }
 
 /// What an output field holds, from the signals array `signals`.
@@ -153,7 +156,16 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         .into_iter()
         .map(|(field, (_, read))| (field, read))
         .collect();
-    Some(Fields { reads })
+    let slots = permutation
+        .map(|permutation| {
+            permutation
+                .into_iter()
+                .enumerate()
+                .map(|(slot, key)| (key.to_string(), slot))
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Fields { reads, slots })
 }
 
 /// What a register or temporary holds.
@@ -353,6 +365,7 @@ mod tests {
         let mut signals = page.signals(&layout, None);
         signals.parent.reasons = vec!["new".into(), "api".into()];
         let fields = Fields {
+            slots: IndexMap::new(),
             reads: IndexMap::from([
                 ("referrer".into(), Read::OrEmpty { index: 2 }),
                 ("hidden".into(), Read::Element { index: 23 }),

@@ -150,6 +150,8 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
     let serialized_body = if let Some(initial) = session.encoder.initial_serialization() {
         let mut prefix = [0u8; 8];
         getrandom::fill(&mut prefix).context("drawing the second payload prefix")?;
+        let trace_id = &merged.trace_id;
+        let session_id = &merged.session_id;
         let locale = "en-us".to_owned();
         let selector_log = plan.selector_log(&options);
         let bytes = plan.serialize_second(
@@ -160,8 +162,16 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
             selector_log,
             &locale,
             &profile.document.shadow_root,
+            (schedule.send_at - session.arrived_ms).max(0),
+            trace_id,
+            session_id,
             prefix,
         )?;
+        if std::env::var_os("CFS_DEBUG_SERIAL2").is_some() {
+            if let Some(bytes) = &bytes {
+                let _ = std::fs::write("/private/tmp/serial2-wire.bin", bytes);
+            }
+        }
         bytes.map(|bytes| session.encoder.encode_serialized(&bytes))
     } else {
         None
@@ -299,14 +309,26 @@ async fn probe_stack(session: &WidgetSession<'_>, plan: &ProbePlan) -> Result<Op
     let cases = fetched.cases.clone();
     let origin = fetched.script_position()?;
     let engine = session.client.engine();
-    let stack = task::spawn_blocking(move || {
+    let fallback_url = fetched.iframe.url.clone();
+    if std::env::var_os("CFS_SKIP_STACK").is_some() {
+        return Ok(Some(format!("Error\n    at {fallback_url}:1:1")));
+    }
+    let recovered = task::spawn_blocking(move || {
         let resumed = call_stack::Resumption::WorkerMessage;
         let geometry = call_stack::recover_probe(&javascript, &cases, calls, resumed)?;
         anyhow::Ok(geometry.format(&origin, engine))
     })
     .await
     .context("the stack recovery thread failed")?
-    .with_context(|| format!("rebuilding probe {}'s stack", probe.index))?;
+    .with_context(|| format!("rebuilding probe {}'s stack", probe.index));
+    let stack = match recovered {
+        Ok(stack) => stack,
+        Err(error) if std::env::var_os("CFS_FAKE_STACK").is_some() => {
+            eprintln!("FAKE STACK due: {error:#}");
+            format!("Error\n    at {fallback_url}:1:1")
+        }
+        Err(error) => return Err(error),
+    };
     Ok(Some(stack))
 }
 
