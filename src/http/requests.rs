@@ -134,27 +134,34 @@ pub async fn fetch_page_image(
     Ok(metrics)
 }
 
+/// An encoded challenge POST from a document.
+struct EncodedPost<'request> {
+    document: &'request Url,
+    referer: &'request str,
+    post_url: &'request Url,
+    cf_chl: &'request str,
+    body: Vec<u8>,
+    content_type: &'request str,
+}
+
 /// Posts an encoded challenge body to `post_url` from `document` using `referer`. Does not
 /// follow redirects, preserving the response for the caller.
 async fn encoded_post(
     client: &BrowserClient,
     kind: RequestKind,
-    document: &Url,
-    referer: &str,
-    post_url: &Url,
-    cf_chl: &str,
-    encoded_body: String,
+    post: EncodedPost<'_>,
 ) -> Result<Response, wreq::Error> {
-    let length = encoded_body.len().to_string();
-    let origin = document.origin().ascii_serialization();
-    let request = decode::preserve_encoding(client.http.post(post_url.as_str()))
+    let length = post.body.len().to_string();
+    let origin = post.document.origin().ascii_serialization();
+    let request = decode::preserve_encoding(client.http.post(post.post_url.as_str()))
         .redirect(Policy::none())
-        .body(encoded_body);
+        .body(post.body);
     let supplied = [
         ("content-length", Some(length.as_str())),
-        ("cf-chl", Some(cf_chl)),
+        ("cf-chl", Some(post.cf_chl)),
+        ("content-type", Some(post.content_type)),
         ("origin", Some(origin.as_str())),
-        ("referer", Some(referer)),
+        ("referer", Some(post.referer)),
     ];
     client.send(request, kind, &supplied).await
 }
@@ -166,16 +173,20 @@ pub async fn post_orchestrator(
     page: &Url,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
+    content_type: &str,
 ) -> Result<Response> {
     encoded_post(
         client,
         RequestKind::OrchestratorPost,
-        page,
-        page.as_str(),
-        post_url,
-        cf_chl,
-        encoded_body,
+        EncodedPost {
+            document: page,
+            referer: page.as_str(),
+            post_url,
+            cf_chl,
+            body: encoded_body,
+            content_type,
+        },
     )
     .await
     .context("sending the orchestrator POST")
@@ -272,17 +283,21 @@ pub async fn post_challenge(
     iframe: &Iframe,
     post_url: &Url,
     cf_chl: &str,
-    encoded_body: String,
+    encoded_body: Vec<u8>,
+    content_type: &str,
 ) -> Result<Response> {
     let referer = iframe_referrer(client, iframe);
     encoded_post(
         client,
         RequestKind::ChallengePost,
-        &iframe.url,
-        &referer,
-        post_url,
-        cf_chl,
-        encoded_body,
+        EncodedPost {
+            document: &iframe.url,
+            referer: &referer,
+            post_url,
+            cf_chl,
+            body: encoded_body,
+            content_type,
+        },
     )
     .await
     .context("sending the challenge POST")
@@ -475,9 +490,16 @@ mod tests {
             .await
             .unwrap();
         let url = iframe.url.join("/resource").unwrap();
-        post_challenge(client, &iframe, &url, "token", "body".into())
-            .await
-            .unwrap();
+        post_challenge(
+            client,
+            &iframe,
+            &url,
+            "token",
+            b"body".to_vec(),
+            "application/octet-stream",
+        )
+        .await
+        .unwrap();
         fetch_image(client, &iframe, &url).await.unwrap();
         fetch_from_worker(client, &iframe, &url, FetchOptions::NoCache)
             .await
@@ -590,7 +612,8 @@ mod tests {
             &iframe,
             &iframe.url.join("/fo/build/ray/token").unwrap(),
             "token",
-            "abc+$-123".into(),
+            b"abc+$-123".to_vec(),
+            "application/octet-stream",
         )
         .await
         .unwrap();
@@ -599,7 +622,7 @@ mod tests {
         assert_eq!(body, "abc+$-123");
         let headers = head.to_ascii_lowercase();
         for expected in [
-            "content-type: text/plain;charset=utf-8",
+            "content-type: application/octet-stream",
             "cf-chl: token",
             "cf-chl-ra: 0",
             "content-length: 9",

@@ -299,7 +299,7 @@ fn construct<'a>(
 
 fn construct_statements<'a>(
     run: &mut Run<'a, '_>,
-    statements: &'a [Statement<'a>],
+    statements: impl IntoIterator<Item = &'a Statement<'a>>,
     constructed: &mut Constructed<'a>,
     copies: &mut Copies<'a>,
     functions: &HashMap<SymbolId, &'a Function<'a>>,
@@ -308,6 +308,13 @@ fn construct_statements<'a>(
         match statement {
             Statement::BlockStatement(block) => {
                 construct_statements(run, &block.body, constructed, copies, functions);
+            }
+            Statement::WhileStatement(looping) => {
+                let script = run.source();
+                let _ = script;
+                if let Some(statements) = ast::flattened_switch(&looping.body) {
+                    construct_statements(run, statements, constructed, copies, functions);
+                }
             }
             Statement::ExpressionStatement(statement) => {
                 construct_expression(run, &statement.expression, constructed, copies, functions);

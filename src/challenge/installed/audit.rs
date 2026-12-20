@@ -16,74 +16,80 @@ pub(super) fn read(listing: &Listing, installed: &mut Installed) {
     for (&pc, instruction) in &listing.instructions {
         for path in &instruction.paths {
             frame.begin();
-            frame.follow(pc, &path.effects, evaluate, |frame, effect| {
-                // The key factory is declared by evaluating a literal function definition,
-                // after a Trusted Types wrapper has returned that same source string.
-                for argument in effect.call().map_or(&[][..], |(_, arguments)| arguments) {
-                    if let Some(known) = frame.resolve(argument)
-                        && let Some(text) = known.text()
-                        && let Some(function) = text.strip_prefix("function ")
-                        && let Some((name, _)) = function.split_once('(')
-                        && challenge::is_hex_name(name)
-                    {
-                        installed.audit.insert(name.into(), "N".into());
-                        installed
-                            .audit_roles
-                            .insert(name.into(), "function-factory".into());
-                    }
-                }
-                let Effect::SetProperty { object, key, value } = effect else {
-                    return;
-                };
-                let (Some(object), Some(key)) = (frame.resolve(object), frame.resolve(key)) else {
-                    return;
-                };
-                let value = frame.resolve(value);
-                if let Known::Ext(Held::AuditArray(array)) = &object
-                    && let Known::Literal(JsValue::Number(index)) = &key
-                    && *index >= 0.0
-                    && index.fract() == 0.0
-                {
-                    let native = match &value {
-                        Some(Known::Ext(Held::NativeFunction(name))) => {
-                            Some(format!("function {name}() {{ [native code] }}"))
+            frame.follow(
+                pc,
+                &path.effects,
+                |frame, value| evaluate(frame, value, pc),
+                |frame, effect| {
+                    // The key factory is declared by evaluating a literal function definition,
+                    // after a Trusted Types wrapper has returned that same source string.
+                    for argument in effect.call().map_or(&[][..], |(_, arguments)| arguments) {
+                        if let Some(known) = frame.resolve(argument)
+                            && let Some(text) = known.text()
+                            && let Some(function) = text.strip_prefix("function ")
+                            && let Some((name, _)) = function.split_once('(')
+                            && challenge::is_hex_name(name)
+                        {
+                            installed.audit.insert(name.into(), "N".into());
+                            installed
+                                .audit_roles
+                                .insert(name.into(), "function-factory".into());
                         }
-                        _ => None,
-                    };
-                    array.borrow_mut().insert(*index as usize, native);
-                }
-                if !matches!(object, Known::Ext(Held::Window)) {
-                    return;
-                }
-                let Some(name) = key.text().filter(|name| challenge::is_hex_name(name)) else {
-                    return;
-                };
-                let (role, audit) = match value {
-                    Some(Known::Ext(Held::AuditArray(array))) => {
-                        let members: Option<Vec<String>> =
-                            array.borrow().values().cloned().collect();
-                        let Some(members) = members else {
-                            return;
-                        };
-                        let role = if members.is_empty() {
-                            "empty-array"
-                        } else {
-                            "native-array"
-                        };
-                        (role, members.join(","))
                     }
-                    Some(Known::Ext(Held::GpuPromise)) => ("gpu-adapter", "o".into()),
-                    Some(Known::Ext(Held::ClockDelta)) => ("clock-delta", String::new()),
-                    _ => return,
-                };
-                installed.audit.insert(name.into(), audit);
-                installed.audit_roles.insert(name.into(), role.into());
-            });
+                    let Effect::SetProperty { object, key, value } = effect else {
+                        return;
+                    };
+                    let (Some(object), Some(key)) = (frame.resolve(object), frame.resolve(key))
+                    else {
+                        return;
+                    };
+                    let value = frame.resolve(value);
+                    if let Known::Ext(Held::AuditArray(array)) = &object
+                        && let Known::Literal(JsValue::Number(index)) = &key
+                        && *index >= 0.0
+                        && index.fract() == 0.0
+                    {
+                        let native = match &value {
+                            Some(Known::Ext(Held::NativeFunction(name))) => {
+                                Some(format!("function {name}() {{ [native code] }}"))
+                            }
+                            _ => None,
+                        };
+                        array.borrow_mut().insert(*index as usize, native);
+                    }
+                    if !matches!(object, Known::Ext(Held::Window)) {
+                        return;
+                    }
+                    let Some(name) = key.text().filter(|name| challenge::is_hex_name(name)) else {
+                        return;
+                    };
+                    let (role, audit) = match value {
+                        Some(Known::Ext(Held::AuditArray(array))) => {
+                            let members: Option<Vec<String>> =
+                                array.borrow().values().cloned().collect();
+                            let Some(members) = members else {
+                                return;
+                            };
+                            let role = if members.is_empty() {
+                                "empty-array"
+                            } else {
+                                "native-array"
+                            };
+                            (role, members.join(","))
+                        }
+                        Some(Known::Ext(Held::GpuPromise)) => ("gpu-adapter", "o".into()),
+                        Some(Known::Ext(Held::ClockDelta)) => ("clock-delta", String::new()),
+                        _ => return,
+                    };
+                    installed.audit.insert(name.into(), audit);
+                    installed.audit_roles.insert(name.into(), role.into());
+                },
+            );
         }
     }
 }
 
-fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
+fn evaluate(frame: &Frame<Held>, value: &Term, pc: u32) -> Option<Known<Held>> {
     let string = |term: &Term| match frame.resolve(term) {
         Some(Known::Literal(JsValue::String(text))) => Some(text),
         _ => None,
@@ -128,5 +134,5 @@ fn evaluate(frame: &Frame<Held>, value: &Term) -> Option<Known<Held>> {
         }
         _ => {}
     }
-    super::evaluate(frame, value)
+    super::evaluate(frame, value, pc)
 }

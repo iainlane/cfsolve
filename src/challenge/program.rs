@@ -11,7 +11,7 @@ use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument, ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, BindingPattern,
     CallExpression, Expression, Function, FunctionBody, IfStatement, MemberExpression,
-    ObjectExpression, Statement, VariableDeclarator,
+    ObjectExpression, Statement, VariableDeclarator, WhileStatement,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::ScopeFlags;
@@ -19,12 +19,12 @@ use serde::Serialize;
 use url::Url;
 
 use crate::challenge::codec::{Codec, KEY_LENGTH, SEED_LENGTH};
-use crate::challenge::expression;
 use crate::challenge::installed::{self, Installed};
 use crate::challenge::merge::Mapping;
 use crate::challenge::payload::Field;
 use crate::challenge::source::{self, InitialRequest};
 use crate::challenge::state::ScriptState;
+use crate::challenge::{binary, expression};
 use crate::js::ast::{self, Binding, Script};
 use crate::js::{JsValue, Options, Payload};
 use crate::script::Source;
@@ -43,6 +43,10 @@ pub struct ExtractedProgram {
     pub iframe_url: Url,
     /// The function whose result is handed to `send`.
     pub encoder: String,
+    /// Whether the encoder returns raw envelope bytes.
+    pub raw_body: bool,
+    /// Content-Type for the challenge POST.
+    pub content_type: String,
     /// The one function the encoder calls that the VM defines at runtime.
     pub key_transform: String,
     /// The runner call that initialises the VM key material with a literal program.
@@ -56,13 +60,21 @@ pub struct ExtractedProgram {
 }
 
 impl ExtractedProgram {
-    /// Creates a session encoder with a fresh random seed.
-    pub fn session_encoder(&self) -> Result<SessionEncoder> {
+    /// Creates a session encoder with a fresh random seed and the payload's binary field
+    /// layout when the build uses the binary payload format.
+    pub fn session_encoder(&self, state: &ScriptState) -> Result<SessionEncoder> {
         let mut seed = [0; SEED_LENGTH];
         getrandom::fill(&mut seed).context("drawing the session key seed")?;
+        let slots = self
+            .raw_body
+            .then(|| binary::FieldSlots::from_parts(&self.payload_fields, state))
+            .transpose()?;
         Ok(SessionEncoder {
             codec: self.codec.clone(),
             seed,
+            raw_body: self.raw_body,
+            content_type: self.content_type.clone(),
+            slots,
         })
     }
 
@@ -79,6 +91,8 @@ impl ExtractedProgram {
             cf_chl: &self.request.cf_chl,
             options: &self.request.options,
             encoder: &self.encoder,
+            raw_body: self.raw_body,
+            content_type: &self.content_type,
             key_transform: &self.key_transform,
             key_secret: self.codec.secret.iter().copied().map(char::from).collect(),
             initialize_key: &self.initialize_key,
@@ -99,6 +113,8 @@ pub struct EncoderJson<'program> {
     pub cf_chl: &'program str,
     pub options: &'program Options,
     pub encoder: &'program str,
+    pub raw_body: bool,
+    pub content_type: &'program str,
     pub key_transform: &'program str,
     pub key_secret: String,
     pub initialize_key: &'program str,
@@ -145,6 +161,14 @@ impl<'source> PreparedSession<'source> {
         components.visit_program(script.program);
         let templates = components.templates();
         let encoder = candidates::exactly_one(components.encoders, "XHR body encoder")?;
+        let raw_body = sends_raw_body(script, encoder);
+        let content_type = request_content_type(script).unwrap_or_else(|| {
+            if raw_body {
+                "application/octet-stream".to_owned()
+            } else {
+                "text/plain;charset=UTF-8".to_owned()
+            }
+        });
         let (initial_program, initialize_key) =
             candidates::exactly_one(components.programs, "literal initial VM program")?;
         let payload_fields = candidates::exactly_one(templates, "first payload template")??;
@@ -184,6 +208,8 @@ impl<'source> PreparedSession<'source> {
             request,
             iframe_url: iframe_url.clone(),
             encoder: script.name(encoder).to_owned(),
+            raw_body,
+            content_type,
             key_transform: root.key_transform,
             initialize_key,
             installed,
@@ -266,6 +292,79 @@ impl<'a> Visit<'a> for EncoderRoot<'a> {
         }
         walk::walk_call_expression(self, call);
     }
+}
+
+/// Whether a call to `encoder` passes a truthy second argument, selecting raw envelope bytes.
+fn sends_raw_body<'a>(script: Script<'a>, encoder: Binding<'a>) -> bool {
+    struct Calls<'a> {
+        script: Script<'a>,
+        encoder: Binding<'a>,
+        raw: bool,
+    }
+
+    impl<'a> Visit<'a> for Calls<'a> {
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if let Expression::Identifier(callee) = &call.callee
+                && self.script.binding(callee) == self.encoder
+                && call
+                    .arguments
+                    .get(1)
+                    .and_then(Argument::as_expression)
+                    .is_some_and(|argument| {
+                        matches!(
+                            argument.without_parentheses(),
+                            Expression::BooleanLiteral(literal) if literal.value
+                        )
+                    })
+            {
+                self.raw = true;
+            }
+
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut calls = Calls {
+        script,
+        encoder,
+        raw: false,
+    };
+    calls.visit_program(script.program);
+    calls.raw
+}
+
+/// The Content-Type string passed to `setRequestHeader`, when the script sets one value.
+fn request_content_type(script: Script<'_>) -> Option<String> {
+    struct Headers(BTreeSet<String>);
+
+    impl<'a> Visit<'a> for Headers {
+        fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
+            if let Some(member) = call.callee.without_parentheses().as_member_expression()
+                && ast::member_str(member) == Some("setRequestHeader")
+                && let Some(name) = call
+                    .arguments
+                    .first()
+                    .and_then(Argument::as_expression)
+                    .and_then(ast::static_str)
+                && name.eq_ignore_ascii_case("content-type")
+                && let Some(value) = call
+                    .arguments
+                    .get(1)
+                    .and_then(Argument::as_expression)
+                    .and_then(ast::static_str)
+            {
+                self.0.insert(value.to_owned());
+            }
+
+            walk::walk_call_expression(self, call);
+        }
+    }
+
+    let mut headers = Headers(BTreeSet::new());
+    headers.visit_program(script.program);
+    let mut values = headers.0.into_iter();
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
 /// Finds the encoder callee created by the VM at runtime. It is the only callee in `definition`
@@ -520,7 +619,7 @@ impl<'a> Visit<'a> for Calls<'a> {
 
 /// Matches a property set on the payload object through the script's runtime API, as
 /// `EH(object, "key", value)` or `api[6](object, "key", value)`.
-fn property_assignment<'b, 'a>(
+pub(crate) fn property_assignment<'b, 'a>(
     script: Script<'a>,
     call: &'b CallExpression<'a>,
 ) -> Option<(
@@ -611,6 +710,18 @@ impl Components<'_, '_> {
 }
 
 impl<'a> Visit<'a> for Components<'_, 'a> {
+    fn visit_while_statement(&mut self, looping: &WhileStatement<'a>) {
+        let script = self.script;
+        let looping = script.lend(looping, AstKind::as_while_statement);
+        if let Some(statements) = crate::js::ast::flattened_switch(&looping.body) {
+            for statement in statements {
+                self.visit_statement(statement);
+            }
+            return;
+        }
+        walk::walk_while_statement(self, looping);
+    }
+
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some((target, key, value)) = property_assignment(self.script, call) {
             let entry = self
@@ -665,12 +776,32 @@ impl<'a> Visit<'a> for Components<'_, 'a> {
 pub struct SessionEncoder {
     codec: Codec,
     seed: [u8; SEED_LENGTH],
+    raw_body: bool,
+    content_type: String,
+    slots: Option<binary::FieldSlots>,
 }
 
 impl SessionEncoder {
+    /// Encodes `payload` in the session's wire format.
+    pub fn encode(&self, payload: &Payload) -> Result<Vec<u8>> {
+        if let Some(slots) = &self.slots {
+            let bytes = binary::serialize(payload, slots)?;
+            return Ok(self.codec.encode_serialized_bytes(&bytes, self.seed));
+        }
+        if self.raw_body {
+            return Ok(self.codec.encode_bytes(payload, self.seed));
+        }
+        Ok(self.codec.encode(payload, self.seed).into_bytes())
+    }
+
     #[must_use]
-    pub fn encode(&self, payload: &Payload) -> String {
-        self.codec.encode(payload, self.seed)
+    pub fn raw_body(&self) -> bool {
+        self.raw_body
+    }
+
+    #[must_use]
+    pub fn content_type(&self) -> &str {
+        &self.content_type
     }
 }
 

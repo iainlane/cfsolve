@@ -108,25 +108,28 @@ impl Channel<'_> {
     pub(super) async fn submit(&self, submission: &Submission, stage: Stage) -> Result<PostResult> {
         let name = format!("{}payload.json", stage.prefix());
         self.sink.json(&name, &submission.plaintext)?;
-        let body = self.encoder.encode(&submission.plaintext);
+        let body = self.encoder.encode(&submission.plaintext)?;
         timing::sleep_until(submission.send_at).await;
         self.post(body, stage).await
     }
 
     /// Posts encoded `body` and decodes the returned program. Saves each part of the response
     /// before checking it, so failures leave diagnostics.
-    pub(super) async fn post(&self, body: String, stage: Stage) -> Result<PostResult> {
+    pub(super) async fn post(&self, body: Vec<u8>, stage: Stage) -> Result<PostResult> {
         use base64::Engine as _;
 
         let (client, sink, request) = (self.client, self.sink, self.request);
         let (url, cf_chl) = (&request.url, &request.cf_chl);
+        let content_type = self.encoder.content_type();
         let name = format!("{}response", stage.prefix());
         let timer = Timer::start();
         let response = match self.origin {
             Origin::Iframe(iframe) => {
-                http::post_challenge(client, iframe, url, cf_chl, body).await?
+                http::post_challenge(client, iframe, url, cf_chl, body, content_type).await?
             }
-            Origin::Page(page) => http::post_orchestrator(client, page, url, cf_chl, body).await?,
+            Origin::Page(page) => {
+                http::post_orchestrator(client, page, url, cf_chl, body, content_type).await?
+            }
         };
         let waiting_ms = timer.elapsed_ms();
         let status = response.status();

@@ -80,7 +80,7 @@ pub(super) fn fold_with_entries(listing: &mut Listing, exceptions: &BTreeSet<u32
                 let text = if let Term::Call {
                     callee, arguments, ..
                 } = term
-                    && let Some(Fact::Decoder(_)) = fact(callee)
+                    && let Some(Fact::Decoder(_) | Fact::HostDecoder(_)) = fact(callee)
                     && let Some(Fact::Text(text)) = &value
                     && let [argument] = arguments.as_slice()
                     && let Some(Fact::Text(argument)) = fact(argument)
@@ -224,7 +224,9 @@ impl<'listing> Program<'listing> {
                 });
             only(copied.collect::<Option<BTreeSet<_>>>()?)
         });
-        let argument = only(arguments.collect::<BTreeSet<_>>())?;
+        let args_set: BTreeSet<_> = arguments.collect();
+        let result_reg = only(results)?;
+        let argument = only(args_set)?;
         let graph = Graph::new(listing);
         let scopes = Scopes::new(listing, &graph);
         Some(Self {
@@ -237,7 +239,7 @@ impl<'listing> Program<'listing> {
             start,
             global,
             argument,
-            result: only(results)?,
+            result: result_reg,
             scopes,
             factories: RefCell::default(),
             decoded: RefCell::default(),
@@ -417,22 +419,46 @@ impl<'listing> Program<'listing> {
                 Fact::Global
             }
             Term::Closure { pc, .. } => Fact::Closure(*pc),
+            Term::Opaque(what) if what == "function" => Fact::Opaque,
             Term::Call {
                 callee,
                 this: None,
                 arguments,
-            } => match (fact(callee)?, arguments.as_slice()) {
-                (Fact::Closure(pc), [argument])
-                    if fact(argument)? == Fact::Global && self.is_factory(pc) =>
+            } => {
+                if matches!(&**callee, Term::Global(_))
+                    && let [argument] = arguments.as_slice()
                 {
-                    Fact::Decoder(pc)
+                    match fact(argument)? {
+                        fact @ (Fact::Opaque | Fact::HostDecoder(_)) => return Some(fact),
+                        _ => return None,
+                    }
                 }
-                (Fact::Decoder(pc), [argument]) => match fact(argument)? {
-                    Fact::Text(text) => Fact::Text(Text::Shared(self.decode(pc, &text)?)),
+                match (fact(callee)?, arguments.as_slice()) {
+                    (Fact::Closure(pc), [argument])
+                        if fact(argument)? == Fact::Global && self.is_factory(pc) =>
+                    {
+                        Fact::Decoder(pc)
+                    }
+                    (Fact::Decoder(pc), [argument]) => match fact(argument)? {
+                        Fact::Text(text) => Fact::Text(Text::Shared(self.decode(pc, &text)?)),
+                        _ => return None,
+                    },
+                    (Fact::Opaque, [global, seed]) if fact(global)? == Fact::Global => {
+                        let seed = fact(seed)?.number()?;
+                        let seed = u16::try_from(seed as i64).ok().filter(|_| {
+                            seed.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&seed)
+                        })?;
+                        Fact::HostDecoder(seed)
+                    }
+                    (Fact::HostDecoder(seed), [argument]) => match fact(argument)? {
+                        Fact::Text(text) => {
+                            Fact::Text(Text::Shared(Rc::from(decode_masked(&text, seed)?)))
+                        }
+                        _ => return None,
+                    },
                     _ => return None,
-                },
-                _ => return None,
-            },
+                }
+            }
             Term::Unary(UnaryOperator::Typeof, argument) => {
                 Fact::Text(Text::Listing(fact(argument)?.type_name()))
             }
@@ -620,8 +646,12 @@ enum Fact<'listing> {
     Global,
     /// A program function by entry.
     Closure(u32),
+    /// A function the listing does not show, such as the script's string decoder.
+    Opaque,
     /// The decoder that the factory with this entry makes.
     Decoder(u32),
+    /// A decoder from the script's masked-UTF-16 factory with this seed.
+    HostDecoder(u16),
 }
 
 type Facts<'listing> = Registers<Fact<'listing>>;
@@ -672,7 +702,14 @@ impl<'listing> Fact<'listing> {
             Self::Number(_) => "number",
             Self::Text(_) => "string",
             Self::Global => "object",
-            Self::Closure(_) | Self::Decoder(_) => "function",
+            Self::Closure(_) | Self::Opaque | Self::Decoder(_) | Self::HostDecoder(_) => "function",
+        }
+    }
+
+    fn number(&self) -> Option<f64> {
+        match self {
+            Self::Number(value) => Some(*value),
+            _ => None,
         }
     }
 
@@ -680,7 +717,10 @@ impl<'listing> Fact<'listing> {
     /// functions are unknown, as one factory makes a new decoder on each call.
     fn strictly_equals(&self, other: &Self) -> Option<bool> {
         match (self, other) {
-            (Self::Closure(_) | Self::Decoder(_), Self::Closure(_) | Self::Decoder(_)) => None,
+            (
+                Self::Closure(_) | Self::Opaque | Self::Decoder(_) | Self::HostDecoder(_),
+                Self::Closure(_) | Self::Opaque | Self::Decoder(_) | Self::HostDecoder(_),
+            ) => None,
             (Self::Number(left), Self::Number(right)) => Some(left == right),
             _ => Some(self == other),
         }
@@ -1223,6 +1263,48 @@ fn from_char_code(arguments: &[Value]) -> Option<Value> {
         .map(|argument| Some(js::uint32(argument.number()?) as u16))
         .collect::<Option<_>>()?;
     Some(Value::String(units))
+}
+
+/// Decodes a string encoded for the script's masked UTF-16 decoder, whose seed selects the
+/// initial XOR mask.
+fn decode_masked(text: &str, seed: u16) -> Option<String> {
+    let Value::String(units) = atob(&text.encode_utf16().collect::<Vec<_>>())? else {
+        return None;
+    };
+    let low = |unit: u16| u8::try_from(unit).ok();
+    let mut out: Vec<u16> = Vec::new();
+    let mut index = 0;
+    while index + 1 < units.len() {
+        let first = low(units[index])? ^ (seed & 0xff) as u8;
+        let second = low(units[index + 1])? ^ (seed >> 8) as u8;
+        if first == 255 || second == 255 {
+            break;
+        }
+        out.push(u16::from(first));
+        out.push(u16::from(second));
+        index += 2;
+    }
+    let mut key = seed;
+    let rotate = |key: u16| key.rotate_left(8);
+    let byte = |index: &mut usize| -> Option<u8> {
+        let unit = low(*units.get(*index)?)?;
+        *index += 1;
+        Some(unit)
+    };
+    while index < units.len() {
+        key = rotate(key);
+        let first = byte(&mut index)? ^ (key >> 8) as u8;
+        if first == 255 {
+            key = rotate(key);
+            let second = byte(&mut index)? ^ (key >> 8) as u8;
+            key = rotate(key);
+            let third = byte(&mut index)? ^ (key >> 8) as u8;
+            out.push(u16::from(second) | (u16::from(third) << 8));
+        } else {
+            out.push(u16::from(first));
+        }
+    }
+    String::from_utf16(&out).ok()
 }
 
 /// `atob`: the forgiving base64 decode, giving one code unit per byte.

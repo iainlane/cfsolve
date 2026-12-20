@@ -3,6 +3,30 @@
 //! scope for those functions to capture. Scoped plans resolve every binding through scopes.
 //! Unsupported syntax becomes a node that stops evaluation if reached.
 
+/// Appends the binding symbols of `pattern` in source order.
+fn binding_names(pattern: &BindingPattern<'_>, out: &mut Vec<SymbolId>) {
+    match pattern {
+        BindingPattern::BindingIdentifier(name) => out.push(name.symbol_id()),
+        BindingPattern::ObjectPattern(object) => {
+            for property in &object.properties {
+                binding_names(&property.value, out);
+            }
+            if let Some(rest) = &object.rest {
+                binding_names(&rest.argument, out);
+            }
+        }
+        BindingPattern::ArrayPattern(array) => {
+            for element in array.elements.iter().flatten() {
+                binding_names(element, out);
+            }
+            if let Some(rest) = &array.rest {
+                binding_names(&rest.argument, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -184,7 +208,11 @@ pub(super) fn scoped_arrow<'ast>(
 ) -> Vec<Statement<'ast>> {
     let mut compiler = PlanCompiler::new(script);
     match &arrow.body {
-        ArrowFunctionBody::FunctionBody(body) => compiler.body(&body.statements),
+        ArrowFunctionBody::FunctionBody(body) => {
+            let mut plan = compiler.variables_hoisted(&body.statements);
+            plan.extend(compiler.body(&body.statements));
+            plan
+        }
         body => {
             let body = body
                 .as_expression()
@@ -522,6 +550,7 @@ impl<'a> PlanCompiler<'a> {
     /// its statements, and what it returns.
     fn routine(&mut self, routine: Routine<'a>) -> Vec<Statement<'a>> {
         let mut plan = self.hoisted(routine.statements);
+        plan.extend(self.variables_hoisted(routine.statements));
         for declaration in routine.declarations {
             plan.push(self.variables(declaration, false));
         }
@@ -683,6 +712,43 @@ impl<'a> PlanCompiler<'a> {
             }
             _ => Statement::Expression(self.unsupported("a declaration")),
         }
+    }
+
+    /// Declares every `var` binding in `statements` at the start of the enclosing function,
+    /// as JavaScript hoists them out of nested blocks without running their initializers.
+    fn variables_hoisted(&mut self, statements: &'a [Stmt<'a>]) -> Vec<Statement<'a>> {
+        struct Vars {
+            names: Vec<SymbolId>,
+        }
+        impl<'a> Visit<'a> for Vars {
+            fn visit_variable_declaration(&mut self, declaration: &VariableDeclaration<'a>) {
+                if declaration.kind == VariableDeclarationKind::Var {
+                    for declarator in &declaration.declarations {
+                        binding_names(&declarator.id, &mut self.names);
+                    }
+                }
+                walk::walk_variable_declaration(self, declaration);
+            }
+            fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+            fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        }
+        let mut vars = Vars { names: Vec::new() };
+        for statement in statements {
+            vars.visit_statement(statement);
+        }
+        let declarations: Vec<_> = vars
+            .names
+            .into_iter()
+            .map(|symbol| Declaration {
+                name: self.name(Binding::Symbol(symbol)),
+                init: None,
+                keeps: true,
+            })
+            .collect();
+        if declarations.is_empty() {
+            return Vec::new();
+        }
+        vec![Statement::Declare(declarations)]
     }
 
     /// Plans a variable declaration, with its initializers if `initialized`.

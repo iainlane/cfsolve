@@ -192,7 +192,7 @@ impl<'ast> Run<'ast, '_> {
             Builtin::ArrayBuffer => {
                 let length = argument(0)
                     .number()
-                    .and_then(convert::length)
+                    .and_then(convert::index)
                     .ok_or_else(|| {
                         Stop::unsupported(&format!("ArrayBuffer of {}", argument(0).expr()))
                     })?;
@@ -202,7 +202,7 @@ impl<'ast> Run<'ast, '_> {
                 Value::Undefined => Ok(Value::Float64Array(Rc::default())),
                 Value::Bytes(buffer) => Ok(Value::Float64Array(buffer)),
                 Value::Number(length) => {
-                    let length = convert::length(length).ok_or_else(|| {
+                    let length = convert::index(length).ok_or_else(|| {
                         Stop::unsupported(&format!("Float64Array of length {length}"))
                     })?;
                     Ok(Value::Float64Array(Rc::new(RefCell::new(vec![
@@ -584,7 +584,7 @@ impl<'ast> Run<'ast, '_> {
                 Value::Undefined => Ok(Value::Int32Array(Rc::default())),
                 Value::Bytes(buffer) => Ok(Value::Int32Array(buffer)),
                 Value::Number(length) => {
-                    let length = convert::length(length).ok_or_else(|| {
+                    let length = convert::index(length).ok_or_else(|| {
                         Stop::unsupported(&format!("Int32Array of length {length}"))
                     })?;
                     Ok(Value::Int32Array(Rc::new(RefCell::new(vec![
@@ -600,7 +600,7 @@ impl<'ast> Run<'ast, '_> {
             Builtin::Uint8Array => match argument(0) {
                 Value::Undefined => Ok(Value::Bytes(Rc::default())),
                 Value::Number(length) => {
-                    let length = convert::length(length).ok_or_else(|| {
+                    let length = convert::index(length).ok_or_else(|| {
                         Stop::unsupported(&format!("Uint8Array of length {length}"))
                     })?;
                     Ok(Value::Bytes(Rc::new(RefCell::new(vec![0; length]))))

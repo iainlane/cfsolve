@@ -1,7 +1,7 @@
 //! Recovers payload layouts by folding literal object construction without executing calls or
 //! control flow.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use indexmap::IndexMap;
@@ -12,6 +12,7 @@ use crate::candidates;
 use crate::js::{JsValue, json};
 use crate::listing::Index;
 use crate::listing::fold::{self, Frame, Known, PAYLOAD_CELL};
+use crate::vm::dataflow::Facts as _;
 use crate::vm::{Constant, Effect, Term};
 
 /// Minimum length of a record's opaque token and input values. Field names run five or six
@@ -69,7 +70,8 @@ fn resolve(term: &Term, frame: &Frame<Held>, pool: &str) -> Option<Known<Held>> 
                 && matches!(&**key, Term::Const(Constant::String(text)) if text == name))
     };
     Some(match term {
-        Term::Cell(PAYLOAD_CELL) => read(Scope::Input, Vec::new()),
+        Term::Cell(PAYLOAD_CELL) | Term::Cell(20) => read(Scope::Input, Vec::new()),
+        Term::Cell(3) => Known::Decoder,
         Term::Closure { .. } => Known::Ext(Held::Function),
         Term::Call {
             callee, arguments, ..
@@ -135,6 +137,14 @@ fn resolve(term: &Term, frame: &Frame<Held>, pool: &str) -> Option<Known<Held>> 
         },
         Term::Call {
             callee, arguments, ..
+        } if matches!(&**callee, Term::Global(_)) && arguments.len() == 1 => {
+            match resolve(&arguments[0])? {
+                setup @ Known::Decoder => setup,
+                _ => return None,
+            }
+        }
+        Term::Call {
+            callee, arguments, ..
         } if arguments.is_empty() => {
             if method(callee, Held::Date, "now") {
                 Known::Ext(Held::Now)
@@ -154,7 +164,13 @@ fn resolve(term: &Term, frame: &Frame<Held>, pool: &str) -> Option<Known<Held>> 
         } => {
             let argument = resolve(arguments.first()?)?;
             match resolve(callee) {
-                Some(Known::Decoder) => fold::decode(&argument, pool)?.forget_decoding(),
+                Some(Known::Decoder) => {
+                    let call_pool = arguments
+                        .get(1)
+                        .and_then(resolve)
+                        .and_then(|known| known.text().map(str::to_owned));
+                    fold::decode(&argument, call_pool.as_deref().unwrap_or(pool))?.forget_decoding()
+                }
                 Some(Known::Ext(Held::Exec(pattern))) if arguments.len() == 1 => {
                     Known::Ext(Held::Matched {
                         pattern,
@@ -514,6 +530,61 @@ impl Written {
     }
 }
 
+/// Computes entry frames through normal control flow and hidden string branches.
+fn frames_by_pc(index: &Index<'_>, setup: &Frame<Held>, pool: &str) -> BTreeMap<u32, Frame<Held>> {
+    let listing = index.listing();
+    let mut hidden: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for branch in &listing.hidden {
+        hidden
+            .entry(branch.compare)
+            .or_default()
+            .push(branch.target.pc);
+    }
+    let mut incoming: BTreeMap<u32, Frame<Held>> = BTreeMap::new();
+    let mut pending: VecDeque<u32> = VecDeque::new();
+    let reach = |pc: u32,
+                 frame: Frame<Held>,
+                 incoming: &mut BTreeMap<u32, Frame<Held>>,
+                 pending: &mut VecDeque<u32>| {
+        match incoming.get_mut(&pc) {
+            None => {
+                incoming.insert(pc, frame);
+                pending.push_back(pc);
+            }
+            Some(known) => {
+                if known.meet(&frame) {
+                    pending.push_back(pc);
+                }
+            }
+        }
+    };
+    for function in &listing.functions {
+        reach(function.pc, setup.clone(), &mut incoming, &mut pending);
+    }
+    while let Some(pc) = pending.pop_front() {
+        let Some(instruction) = listing.instructions.get(&pc) else {
+            continue;
+        };
+        let entry = incoming[&pc].clone();
+        for path in &instruction.paths {
+            let mut frame = entry.clone();
+            frame.begin();
+            let evaluate = |frame: &Frame<Held>, term: &Term| resolve(term, frame, pool);
+            if !fold::feasible(path, |term| evaluate(&frame, term)) {
+                continue;
+            }
+            frame.follow(pc, &path.effects, evaluate, |_, _| {});
+            if let Some(next) = path.exit.continues_at() {
+                reach(next.pc, frame, &mut incoming, &mut pending);
+            }
+        }
+        for &target in hidden.get(&pc).into_iter().flatten() {
+            reach(target, entry.clone(), &mut incoming, &mut pending);
+        }
+    }
+    incoming
+}
+
 /// Folds each function once using values known after setup: common header values and the
 /// global-object register representing `window`.
 pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
@@ -523,23 +594,26 @@ pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
     }
     let input = Some(read(Scope::Input, Vec::new()));
     let evaluate = |frame: &Frame<Held>, term: &Term| resolve(term, frame, pool);
+    let frames = frames_by_pc(index, &setup, pool);
     let mut functions: Vec<FunctionWrites> = Vec::new();
-    let mut frame = setup.clone();
     // Options a branch replaced with zero after reading them.
     let mut zeroed: BTreeSet<Vec<String>> = BTreeSet::new();
     // The object last published into the payload cell.
     let mut publication: Option<Publication> = None;
     for (&pc, instruction) in &index.listing().instructions {
         if index.is_entry(pc) || functions.is_empty() {
-            frame = setup.clone();
             zeroed.clear();
             publication = None;
             functions.push(FunctionWrites::default());
         }
+        let Some(entry) = frames.get(&pc) else {
+            continue;
+        };
         let function = functions
             .last_mut()
             .expect("a function was pushed before the first instruction");
         for path in &instruction.paths {
+            let mut frame = entry.clone();
             frame.begin();
             // Handlers expose both forms of a call; a known undefined receiver rules one out.
             if !fold::feasible(path, |term| evaluate(&frame, term)) {
@@ -604,7 +678,7 @@ pub(in crate::stage2) fn scan(index: &Index<'_>, pool: &str) -> Scan {
                             value,
                         });
                     }
-                    Effect::SetCell(PAYLOAD_CELL, value) => {
+                    Effect::SetCell(PAYLOAD_CELL | 20, value) => {
                         if let Some(Known::Object(id)) = resolve(value) {
                             publication = Some(Publication { object: id, pc });
                         }

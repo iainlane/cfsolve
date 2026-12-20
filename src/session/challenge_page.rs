@@ -163,7 +163,7 @@ pub(crate) async fn begin(
         plaintext: first.plaintext,
         send_at,
     };
-    let encoder = first.program.session_encoder()?;
+    let encoder = first.program.session_encoder(&first.state)?;
     let channel = Channel {
         client,
         sink,

@@ -536,8 +536,49 @@ pub(super) fn run_function<'a>(
     })
 }
 
+/// Finds the `(0, table[opcode])(machine)` call of a table-based dispatch loop.
+pub(crate) fn table_dispatch<'a>(
+    script: Script<'a>,
+    function: &'a Function<'a>,
+) -> Option<(Binding<'a>, &'a Expression<'a>)> {
+    let body = function.body.as_deref()?;
+    let mut found = None;
+    for node in script.nodes.iter() {
+        let AstKind::CallExpression(call) = node.kind() else {
+            continue;
+        };
+        if !body.span.contains_inclusive(call.span) {
+            continue;
+        }
+        let Expression::SequenceExpression(sequence) = call.callee.without_parentheses() else {
+            continue;
+        };
+        let [Expression::NumericLiteral(zero), member] = sequence.expressions.as_slice() else {
+            continue;
+        };
+        if zero.value != 0.0 {
+            continue;
+        }
+        let Some(member) = member.as_member_expression() else {
+            continue;
+        };
+        let MemberExpression::ComputedMemberExpression(member) = member else {
+            continue;
+        };
+        let Expression::Identifier(table) = member.object.without_parentheses() else {
+            continue;
+        };
+        let binding = script.binding(table);
+        if found.is_some() {
+            return None;
+        }
+        found = Some((binding, &member.expression));
+    }
+    found
+}
+
 /// Finds the first call in the run function whose first argument is the machine and whose target
-/// contains a dispatch switch.
+/// contains a dispatch switch or handler table.
 struct DispatchCall<'functions, 'a> {
     script: Script<'a>,
     functions: &'functions HashMap<SymbolId, &'a Function<'a>>,
@@ -555,7 +596,8 @@ impl<'a> Visit<'a> for DispatchCall<'_, 'a> {
             && let Expression::Identifier(callee) = &call.callee
             && let Some(symbol) = self.script.symbol(callee)
             && let Some(&function) = self.functions.get(&symbol)
-            && first_switch_in(function).is_some()
+            && (first_switch_in(function).is_some()
+                || table_dispatch(self.script, function).is_some())
         {
             self.found = Some((
                 function,
@@ -712,7 +754,15 @@ pub(super) fn handlers<'a>(
         .context("the dispatch loop function has no body")?;
     let mut switches = Vec::new();
     collect_switches(&body.statements, &mut switches);
-    ensure!(!switches.is_empty(), "the dispatch loop has no switch");
+    if switches.is_empty()
+        && let Some((table, _)) = table_dispatch(script, dispatch.function)
+    {
+        return table_handlers(script, functions, table);
+    }
+    ensure!(
+        !switches.is_empty(),
+        "the dispatch loop has no switch or handler table"
+    );
     let machine = dispatch.machine();
     let mut accepted = Vec::new();
     let mut last_error = None;
@@ -728,6 +778,64 @@ pub(super) fn handlers<'a>(
         1 => Ok(accepted.remove(0)),
         count => bail!("the dispatch loop has {count} handler switches"),
     }
+}
+
+/// Extracts handlers from a table assigned to the dispatch table binding.
+fn table_handlers<'a>(
+    script: Script<'a>,
+    functions: &HashMap<SymbolId, &'a Function<'a>>,
+    table: Binding<'a>,
+) -> Result<HashMap<u8, Handler<'a>>> {
+    let mut array = None;
+    for node in script.nodes.iter() {
+        let AstKind::AssignmentExpression(assignment) = node.kind() else {
+            continue;
+        };
+        let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
+            continue;
+        };
+        if script.binding(name) != table {
+            continue;
+        }
+        let Expression::ArrayExpression(found) = assignment.right.without_parentheses() else {
+            continue;
+        };
+        if array.replace(found).is_some() {
+            bail!("the dispatch table is assigned more than once");
+        }
+    }
+    let array = array.context("the dispatch table assignment was not found")?;
+    let mut handlers = HashMap::default();
+    for (index, element) in array.elements.iter().enumerate() {
+        let Some(expression) = element.as_expression() else {
+            continue;
+        };
+        let function = match expression.without_parentheses() {
+            Expression::FunctionExpression(function) => function,
+            Expression::Identifier(name) => {
+                let Some(symbol) = script.symbol(name) else {
+                    continue;
+                };
+                let Some(&function) = functions.get(&symbol) else {
+                    continue;
+                };
+                function
+            }
+            _ => continue,
+        };
+        let opcode = u8::try_from(index).context("the dispatch table has more than 256 entries")?;
+        handlers.insert(
+            opcode,
+            Handler {
+                calls: vec![HandlerCall {
+                    function,
+                    arguments: Vec::new(),
+                }],
+            },
+        );
+    }
+    ensure!(!handlers.is_empty(), "the dispatch table has no handlers");
+    Ok(handlers)
 }
 
 fn parse_handlers<'a>(

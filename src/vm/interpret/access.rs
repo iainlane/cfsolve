@@ -388,8 +388,7 @@ impl<'ast> Run<'ast, '_> {
                     Key::Value(key) => key.number(),
                 };
                 let index = index
-                    .and_then(convert::length)
-                    .filter(|&index| index < MAXIMUM_LENGTH)
+                    .and_then(convert::index)
                     .ok_or_else(|| unsupported("byte index", key))?;
                 let byte = value
                     .number()
@@ -408,7 +407,7 @@ impl<'ast> Run<'ast, '_> {
                     Key::Value(key) => key.number(),
                 };
                 let index = index
-                    .and_then(convert::length)
+                    .and_then(convert::index)
                     .ok_or_else(|| unsupported("int32 array index", key))?;
                 let number = value.number().ok_or_else(|| {
                     Stop::unsupported(&format!("int32 array value {}", value.expr()))
@@ -428,7 +427,7 @@ impl<'ast> Run<'ast, '_> {
                     Key::Value(key) => key.number(),
                 };
                 let index = index
-                    .and_then(convert::length)
+                    .and_then(convert::index)
                     .ok_or_else(|| unsupported("float64 array index", key))?;
                 let number = value.number().ok_or_else(|| {
                     Stop::unsupported(&format!("float64 array value {}", value.expr()))

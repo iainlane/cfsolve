@@ -12,13 +12,14 @@ use oxc::semantic::ScopeFlags;
 use super::access::Key;
 use super::copies::Copies;
 use super::mix32::Mix32;
-use super::operator::Operators;
+use super::operator::{Operators, UnaryOperators};
+use super::property;
 use super::register_helpers::{self, Helper};
 use super::run::Run;
 use crate::js;
 use crate::vm::session::Session;
 use crate::vm::value::{Callable, Value};
-use crate::vm::{HashMap, extract};
+use crate::vm::{HashMap, Term, extract};
 
 /// A native function equivalent to a script function.
 #[derive(Clone)]
@@ -31,6 +32,10 @@ pub(crate) enum Intrinsic {
     Blake3Compress,
     /// The binary operator dispatcher, applied directly to symbolic operands.
     Operator(Rc<Operators>),
+    /// A unary operator helper, applied directly to symbolic operands.
+    Unary(Rc<UnaryOperators>),
+    /// A property read helper, represented as a symbolic `Get`.
+    Get,
 }
 
 /// Script functions with native equivalents, by function address.
@@ -50,7 +55,22 @@ pub(crate) fn intrinsics(session: &Session<'_>) -> Intrinsics {
     if let Some((map, operators)) = Operators::recognize(script, &session.functions)
         && let Some(dispatcher) = Operators::find(script, &session.functions, map)
     {
+        for (symbol, table) in operators.delegates(script, &session.functions, dispatcher) {
+            if let Some(function) = session.functions.get(&symbol) {
+                intrinsics.insert(address(function), Intrinsic::Operator(Rc::new(table)));
+            }
+        }
         intrinsics.insert(address(dispatcher), Intrinsic::Operator(Rc::new(operators)));
+    }
+    for (symbol, operators) in UnaryOperators::recognize(script, &session.functions) {
+        if let Some(function) = session.functions.get(&symbol) {
+            intrinsics.insert(address(function), Intrinsic::Unary(Rc::new(operators)));
+        }
+    }
+    for symbol in property::recognize(script, &session.functions) {
+        if let Some(function) = session.functions.get(&symbol) {
+            intrinsics.insert(address(function), Intrinsic::Get);
+        }
     }
     for function in session.functions.values() {
         let intrinsic = if let Some(helper) =
@@ -119,6 +139,19 @@ impl Intrinsic {
             Self::Register(Helper::Key { returns }) => (run.session.layout.key, returns),
             Self::Blake3Compress => return None,
             Self::Operator(operators) => return operators.call(arguments),
+            Self::Unary(operators) => return operators.call(arguments),
+            Self::Get => {
+                let [object, key] = arguments else {
+                    return None;
+                };
+                if !object.contains_symbolic() && !key.contains_symbolic() {
+                    return None;
+                }
+                return Some(Value::symbolic(Term::Get(
+                    Box::new(object.expr()),
+                    Box::new(key.expr()),
+                )));
+            }
         };
         let [Value::Registers, value @ Value::Number(number), ..] = arguments else {
             return None;

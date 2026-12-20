@@ -23,6 +23,7 @@ mod native_dispatch;
 mod operator;
 mod pattern;
 mod plan;
+mod property;
 mod register_helpers;
 mod run;
 mod semantics;
