@@ -107,7 +107,10 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     // Each stored field's read and the first instruction storing it.
     let mut stores: BTreeMap<String, (u32, Read)> = BTreeMap::new();
     for (&pc, known) in &incoming {
-        for path in &listing.instructions[&pc].paths {
+        let Some(instruction) = listing.instructions.get(&pc) else {
+            continue;
+        };
+        for path in &instruction.paths {
             let Some(temporaries) = transfer(path, &mut known.clone(), table) else {
                 continue;
             };
