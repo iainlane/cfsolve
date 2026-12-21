@@ -28,6 +28,8 @@ pub struct Fields {
     pub url_path: String,
     /// The session's option naming the platform segment of the request path.
     pub platform_property: String,
+    /// The prefix the probe puts before a non-success response status.
+    pub status_prefix: String,
 }
 
 /// How the worker's fetch settled.
@@ -75,7 +77,7 @@ impl Fields {
                 let text = if *ok {
                     text.clone()
                 } else {
-                    format!("status_{status}")
+                    format!("{}{status}", self.status_prefix)
                 };
                 let units: Vec<u16> = text.encode_utf16().take(LIMIT_UTF16).collect();
                 String::from_utf16(&units).context("PAT substring ends in an unpaired surrogate")?
@@ -121,10 +123,62 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             .find(|text| text.starts_with(prefix))
             .and_then(|text| listing::decode_string(text, "").ok())
     };
+    let platform_property = probe
+        .session_features
+        .windows(2)
+        .find(|pair| pair[0] == "_cf_chl_opt" && is_option_name(&pair[1]))
+        .map_or_else(
+            || probe.session_name(reference::PLATFORM_OPTION).to_owned(),
+            |pair| pair[1].to_owned(),
+        );
     Some(Fields {
         token_value: decoded("\0@")?,
         timestamp_value: decoded("\0\r")?,
         url_path: strings.decoded_starting("/pat/")?,
-        platform_property: probe.session_name(reference::PLATFORM_OPTION),
+        platform_property,
+        status_prefix: status_prefix(probe.session_features)
+            .unwrap_or_else(|| "status_".to_owned()),
     })
+}
+
+/// Recovers the prefix placed before a non-success status code.
+///
+/// The feature string immediately before `:r.status,` names the worker's
+/// status property. In the parent's reply handling, another feature string
+/// precedes the same property name; that string is the prefix.
+fn status_prefix(features: &[String]) -> Option<String> {
+    let marker = features.iter().position(|text| text == ":r.status,")?;
+    let status_key = features.get(marker.checked_sub(1)?)?;
+    for (index, text) in features.iter().enumerate() {
+        if index == 0 || index + 1 == marker {
+            continue;
+        }
+        if text == status_key {
+            let prefix = &features[index - 1];
+            if !prefix.is_empty() {
+                return Some(prefix.clone());
+            }
+        }
+    }
+    None
+}
+
+fn is_option_name(text: &str) -> bool {
+    text.len() == 25
+        && text.starts_with('_')
+        && text[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::status_prefix;
+
+    #[test]
+    fn recovers_the_error_prefix_from_the_parent_handler() {
+        let features: Vec<String> = ["_prefix", "_statusKey", "_statusKey", ":r.status,"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(status_prefix(&features), Some("_prefix".to_owned()));
+    }
 }

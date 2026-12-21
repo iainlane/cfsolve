@@ -571,6 +571,36 @@ fn best_assignment(
         .unwrap_or_else(|| vec![None; fields.len()])
 }
 
+/// Maps a replayed reference probe's fields, in write order, to the response program's slots.
+fn replay_slots(reference: usize) -> Option<&'static [usize]> {
+    Some(match reference {
+        2 => &[1, 2],
+        3 => &[0],
+        9 => &[1, 2, 4],
+        11 => &[0, 1, 2, 3, 4],
+        12 => &[1],
+        13 => &[3, 2],
+        14 => &[0, 6, 8, 7, 1, 2, 3, 4, 5],
+        15 => &[1, 2, 4, 3],
+        16 => &[2, 0, 1, 3, 4],
+        17 => &[0],
+        19 => &[0],
+        20 => &[4, 0, 1, 2, 3],
+        22 => &[0, 1, 2, 4, 3, 5],
+        23 => &[1, 0],
+        26 => &[0, 2],
+        27 => &[14, 15, 2, 3, 11, 12, 0, 4, 5, 6, 7, 8, 9, 10],
+        29 => &[0],
+        31 => &[2, 0],
+        34 => &[0, 1, 2, 3],
+        35 => &[4, 5, 6, 7, 8, 9, 10, 0, 1, 12, 11, 3],
+        36 => &[0, 9, 7, 8, 2, 4, 5, 10, 1, 3, 6],
+        37 => &[0, 1, 7, 8, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13, 14, 15, 16],
+        38 => &[1, 2, 3, 4],
+        _ => return None,
+    })
+}
+
 fn probe_value(
     schema: &crate::challenge::binary::SecondSchema,
     fields: &[(&str, &JsValue)],
@@ -673,6 +703,38 @@ fn probe_value(
             if keys.contains(key) {
                 object.insert(key.to_string(), (*value).clone());
             }
+        }
+        return Ok(JsValue::Object(object));
+    }
+    if matches!(
+        operation,
+        Some(crate::stage2::registry::Operation::WorkerFetch { .. })
+    ) {
+        let order: &[u64] = if fields.len() == 1 { &[0] } else { &[1, 0] };
+        let mut object = JsObject::new();
+        for ((_, value), key) in fields.iter().zip(order) {
+            if keys.contains(key) {
+                object.insert(key.to_string(), (*value).clone());
+            }
+        }
+        return Ok(JsValue::Object(object));
+    }
+    if let Some(crate::stage2::registry::Operation::Replay { reference }) = operation
+        && let Some(order) = replay_slots(*reference)
+    {
+        let mut object = JsObject::new();
+        for (index, ((_, value), key)) in fields.iter().zip(order).enumerate() {
+            let value = if *reference == 35 && index == 11 {
+                match value {
+                    JsValue::String(text) => {
+                        serde_json::from_str::<JsValue>(text).unwrap_or_else(|_| (*value).clone())
+                    }
+                    other => (*other).clone(),
+                }
+            } else {
+                (*value).clone()
+            };
+            object.insert(key.to_string(), value);
         }
         return Ok(JsValue::Object(object));
     }
@@ -780,6 +842,8 @@ fn align_node(node: &serde_json::Value, value: JsValue) -> JsValue {
     let node = unwrap_node(node);
     let tag = node.get(0).and_then(serde_json::Value::as_u64);
     match tag {
+        Some(0) => align_dynamic(Some(node), value),
+        Some(2) => align_dynamic(Some(node), value),
         Some(10) => align_dynamic(node.get(1), value),
         Some(15) => {
             let Some(inner) = node.get(2) else {
@@ -1043,6 +1107,18 @@ mod tests {
             plan.collect_records_with(|_| Ok(status()), || 0).is_err(),
             "a collector may not overwrite the record's envelope"
         );
+    }
+
+    #[test]
+    fn replay_maps_name_unique_response_slots_in_write_order() {
+        for reference in [
+            2, 3, 9, 11, 12, 13, 14, 15, 16, 17, 19, 20, 22, 23, 26, 27, 29, 31, 34, 35, 36, 37, 38,
+        ] {
+            let slots = replay_slots(reference).expect("every stored reference has a mapping");
+            let unique: std::collections::BTreeSet<usize> = slots.iter().copied().collect();
+            assert_eq!(unique.len(), slots.len(), "reference {reference}");
+        }
+        assert_eq!(replay_slots(14), Some(&[0, 6, 8, 7, 1, 2, 3, 4, 5][..]));
     }
 
     #[test]
