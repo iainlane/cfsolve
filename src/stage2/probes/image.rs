@@ -118,7 +118,7 @@ impl Fields {
 
 pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     let strings = &probe.strings;
-    if !(strings.has("preload") && strings.has("complete")) {
+    if !(strings.has("complete") && (strings.has("preload") || strings.has("getEntriesByName"))) {
         return None;
     }
     let timestamp = strings
@@ -126,13 +126,27 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         .iter()
         .find(|text| text.starts_with("\0\r"))
         .and_then(|text| listing::decode_string(text, "").ok())?;
+    let platform_property = probe
+        .session_features
+        .windows(2)
+        .find(|pair| pair[0] == "_cf_chl_opt" && is_option_name(&pair[1]))
+        .map_or_else(
+            || probe.session_name(reference::PLATFORM_OPTION).to_owned(),
+            |pair| pair[1].to_owned(),
+        );
     Some(Fields {
         timestamp_value: timestamp,
-        platform_property: probe.session_name(reference::PLATFORM_OPTION),
+        platform_property,
         url_path: strings
             .decoded_starting("/ci/")
             .or_else(|| strings.decoded_starting("/di/"))?,
     })
+}
+
+fn is_option_name(text: &str) -> bool {
+    text.len() == 25
+        && text.starts_with('_')
+        && text[1..].bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
