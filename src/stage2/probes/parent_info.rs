@@ -382,7 +382,7 @@ mod tests {
                         separator: "~".into(),
                     },
                 ),
-                ("past".into(), Read::Element { index: 30 }),
+                ("past".into(), Read::Element { index: 31 }),
             ]),
         };
         assert_eq!(

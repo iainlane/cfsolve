@@ -251,7 +251,7 @@
   },
   "second": {
     "facts": {
-      "worker_fetch_rejected": true,
+      "worker_fetch_rejected": false,
       "navigator": {
         "hardwareConcurrency": 4
       },
