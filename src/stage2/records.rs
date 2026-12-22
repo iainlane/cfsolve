@@ -923,34 +923,37 @@ fn align_dynamic(descriptor: Option<&serde_json::Value>, value: JsValue) -> JsVa
             let JsValue::Object(object) = value else {
                 return value;
             };
+            let field_name = |field: &serde_json::Value| match field.get(0) {
+                Some(serde_json::Value::String(name)) => Some(name.clone()),
+                Some(serde_json::Value::Number(number)) => Some(number.to_string()),
+                _ => None,
+            };
             let mut out = JsObject::new();
             if fields.len() == object.len() {
                 for (field, (_, item)) in fields.iter().zip(object) {
-                    let Some(name) = field.get(0).and_then(serde_json::Value::as_str) else {
+                    let Some(name) = field_name(field) else {
                         continue;
                     };
                     let aligned = field
                         .get(1)
                         .map_or(item.clone(), |node| align_node(node, item));
-                    out.insert(name.to_owned(), aligned);
+                    out.insert(name, aligned);
                 }
                 return JsValue::Object(out);
             }
-            let named: std::collections::HashSet<&str> = fields
-                .iter()
-                .filter_map(|field| field.get(0).and_then(serde_json::Value::as_str))
-                .collect();
-            if object.keys().all(|key| named.contains(key.as_str())) {
+            let named: std::collections::HashSet<String> =
+                fields.iter().filter_map(field_name).collect();
+            if object.keys().all(|key| named.contains(key)) {
                 let mut existing = object;
                 for field in fields {
-                    let Some(name) = field.get(0).and_then(serde_json::Value::as_str) else {
+                    let Some(name) = field_name(field) else {
                         continue;
                     };
-                    if let Some((_, item)) = existing.shift_remove_entry(name) {
+                    if let Some((_, item)) = existing.shift_remove_entry(&name) {
                         let aligned = field
                             .get(1)
                             .map_or(item.clone(), |node| align_node(node, item));
-                        out.insert(name.to_owned(), aligned);
+                        out.insert(name, aligned);
                     }
                 }
                 return JsValue::Object(out);
@@ -961,18 +964,18 @@ fn align_dynamic(descriptor: Option<&serde_json::Value>, value: JsValue) -> JsVa
                 if cursor >= items.len() {
                     break;
                 }
-                let Some(name) = field.get(0).and_then(serde_json::Value::as_str) else {
+                let Some(name) = field_name(field) else {
                     continue;
                 };
                 let Some(inner) = field.get(1) else {
                     let (_, item) = &items[cursor];
-                    out.insert(name.to_owned(), item.clone());
+                    out.insert(name, item.clone());
                     cursor += 1;
                     continue;
                 };
                 if node_accepts(inner, &items[cursor].1) {
                     let (_, item) = items[cursor].clone();
-                    out.insert(name.to_owned(), align_node(inner, item));
+                    out.insert(name, align_node(inner, item));
                     cursor += 1;
                 }
             }

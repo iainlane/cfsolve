@@ -876,16 +876,17 @@ fn encode_dynamic(
                     let Some(pair) = pair.as_array() else {
                         bail!("typed object field is not a pair");
                     };
-                    let name = pair
-                        .first()
-                        .and_then(JsonValue::as_str)
-                        .context("typed object field has no name")?;
+                    let name = match pair.first() {
+                        Some(JsonValue::String(name)) => name.clone(),
+                        Some(JsonValue::Number(number)) => number.to_string(),
+                        _ => bail!("typed object field has no name"),
+                    };
                     let sub = pair.get(1).filter(|value| !value.is_null());
-                    if let Some(value) = properties.get(name).filter(|value| !value.is_undefined())
+                    if let Some(value) = properties.get(&name).filter(|value| !value.is_undefined())
                     {
                         out.push(1);
                         encode_dynamic(out, sub, value)?;
-                        used.push(name.to_owned());
+                        used.push(name);
                         continue;
                     }
                     let candidate = properties.iter().find(|(key, value)| {
