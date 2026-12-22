@@ -346,9 +346,10 @@ impl Session<'_> {
 
     /// The audit's decoded-body size minus the selected Server-Timing duration, when positive.
     fn reduction(&self, probe: &Probe) -> JsValue {
-        let metric = timing_option(&probe.features, self.options)
-            .and_then(|option| self.options.get(option)?.as_str());
         let timing = &self.navigation.server_timing;
+        let metric = timing_option(&probe.features, self.options, timing)
+            .and_then(|option| self.options.get(option)?.as_str())
+            .or_else(|| timing.first().map(|(name, _)| name.as_str()));
         match metric.and_then(|metric| timing.iter().find(|(name, _)| name == metric)) {
             Some((_, duration)) if *duration > 0.0 => {
                 json!(self.navigation.decoded_bytes as f64 - duration)
@@ -358,10 +359,24 @@ impl Session<'_> {
     }
 }
 
-/// Finds the option naming the audit's Server-Timing metric: the first option name after
-/// `decodedBodySize` in the probe's strings, which some builds precede with `_cf_chl_opt`.
-fn timing_option<'f>(features: &'f [String], options: &Options) -> Option<&'f str> {
+/// Finds the option naming the audit's Server-Timing metric. Newer builds collect the option
+/// before `decodedBodySize`, so match an option whose value names a reported metric first, and
+/// otherwise fall back to the first option after `decodedBodySize`.
+fn timing_option<'f>(
+    features: &'f [String],
+    options: &Options,
+    timing: &[(String, f64)],
+) -> Option<&'f str> {
+    let names_metric = |text: &String| {
+        options
+            .get(text.as_str())
+            .and_then(crate::js::JsValue::as_str)
+            .is_some_and(|value| timing.iter().any(|(name, _)| name == value))
+    };
     let decoded = features.iter().position(|text| text == "decodedBodySize")?;
+    if let Some(option) = features.iter().find(|text| names_metric(text)) {
+        return Some(option.as_str());
+    }
     features[decoded..]
         .iter()
         .map(String::as_str)
@@ -728,15 +743,19 @@ mod tests {
             ("aSeky4".to_owned(), json!("frrs4qtc")),
             ("JWud0".to_owned(), json!(1)),
         ]);
+        let timing = [("frrs4qtc".to_owned(), 1.0)];
         let option = |texts: &str| {
             let features: Vec<String> = texts.split(' ').map(str::to_owned).collect();
-            timing_option(&features, &options).map(str::to_owned)
+            timing_option(&features, &options, &timing).map(str::to_owned)
         };
-        // Builds read it with and without naming `_cf_chl_opt` first.
+        // Builds read it with and without naming `_cf_chl_opt` first, and newer ones collect
+        // the option before the navigation properties.
         let current = "JWud0 decodedBodySize encodedBodySize aSeky4 serverTiming";
         assert_eq!(option(current).as_deref(), Some("aSeky4"));
         let named = "decodedBodySize _cf_chl_opt aSeky4 JWud0";
         assert_eq!(option(named).as_deref(), Some("aSeky4"));
+        let reordered = "aSeky4 decodedBodySize encodedBodySize serverTiming";
+        assert_eq!(option(reordered).as_deref(), Some("aSeky4"));
         assert_eq!(option("aSeky4 serverTiming"), None);
     }
 }
