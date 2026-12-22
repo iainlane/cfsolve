@@ -74,10 +74,10 @@ impl Fields {
         JsObject::from_iter([
             (self.order_field.clone(), json!(self.order)),
             (self.iterations_field.clone(), json!(self.iterations)),
-            (self.visible_field.clone(), json!(true)),
             (self.samples.clone(), json!(measurement.samples)),
             (self.compilation.clone(), json!(measurement.compilation_ms)),
             (self.total.clone(), json!(measurement.total_ms)),
+            (self.visible_field.clone(), json!(true)),
         ])
     }
 
@@ -433,7 +433,7 @@ mod tests {
         };
         assert_eq!(
             js::stringify_object(&sample().collect(&measurement)),
-            r#"{"order":[3,2,0,1],"iterations":[9,8,7,0],"visible":true,"samples":[[0.5]],"compile":1.5,"total":2}"#
+            r#"{"order":[3,2,0,1],"iterations":[9,8,7,0],"samples":[[0.5]],"compile":1.5,"total":2,"visible":true}"#
         );
     }
 
