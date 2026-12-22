@@ -26,7 +26,7 @@ use crate::stage2::replay::Globals;
 use crate::{deep_stack, performance_clock};
 
 /// Default loader URL for pages that load Turnstile dynamically without a script tag.
-const LOADER: &str = "https://challenges.cloudflare.com/turnstile/v0/api.js";
+const LOADER: &str = "https://challenges.cloudflare.com/turnstile/v0/api.js?onload=onloadTurnstileCallback&render=explicit";
 
 /// Page context for the widget session.
 pub(crate) struct EmbeddingPage {

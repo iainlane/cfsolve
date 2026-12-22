@@ -72,15 +72,22 @@ impl Fields {
         ];
         let mut fields =
             JsObject::from_iter(fields.map(|(field, value)| (field.to_owned(), value)));
-        let result = match &input.outcome {
+        let truncate = |text: &str| {
+            let units: Vec<u16> = text.encode_utf16().take(LIMIT_UTF16).collect();
+            String::from_utf16(&units).context("PAT substring ends in an unpaired surrogate")
+        };
+        match &input.outcome {
             WorkerOutcome::Response { ok, status, text } => {
-                let text = if *ok {
-                    text.clone()
+                let result = truncate(text)?;
+                let error = if *ok {
+                    None
                 } else {
-                    format!("{}{status}", self.status_prefix)
+                    Some(format!("{}{status}", self.status_prefix))
                 };
-                let units: Vec<u16> = text.encode_utf16().take(LIMIT_UTF16).collect();
-                String::from_utf16(&units).context("PAT substring ends in an unpaired surrogate")?
+                fields.insert(reference::SHARED_RESULT.to_owned(), json!(result));
+                if let Some(error) = error {
+                    fields.insert(reference::PRIVATE_TOKEN_ERROR.to_owned(), json!(error));
+                }
             }
             WorkerOutcome::Rejected { worker_error } => {
                 // The parent creates a new Error from the worker's stringified error. The
@@ -93,10 +100,9 @@ impl Fields {
                         format!("Error: {worker_error}")
                     }),
                 );
-                "E".into()
+                fields.insert(reference::SHARED_RESULT.to_owned(), json!("E"));
             }
-        };
-        fields.insert(reference::SHARED_RESULT.to_owned(), json!(result));
+        }
         Ok(fields)
     }
 }

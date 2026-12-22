@@ -252,6 +252,14 @@
   "second": {
     "facts": {
       "worker_fetch_rejected": false,
+      "connection": {
+        "downlink": 10,
+        "downlinkMax": null,
+        "effectiveType": "4g",
+        "rtt": 50,
+        "saveData": false,
+        "type": null
+      },
       "navigator": {
         "hardwareConcurrency": 4
       },
@@ -462,7 +470,7 @@
       "shadow_root": "[null,\"closed\",\"<body></body>\",\"\",4,4,37,\"function attachShadow() {\\n    [native code]\\n}\"]"
     },
     "image": {
-      "effective_type": "",
+      "effective_type": "4g",
       "online": true
     },
     "durations": {
