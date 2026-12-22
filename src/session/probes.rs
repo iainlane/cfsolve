@@ -68,8 +68,8 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
     let ((schedule, fetches), stack) = tokio::try_join!(probes, probe_stack(session, plan))?;
     observed.stack = stack;
     // Resource timings now include the first POST and probe requests.
+    let mut resources = merged.resources.clone();
     if let Some(timing) = &merged.state.timing {
-        let mut resources = merged.resources.clone();
         let timeline = &merged.timeline;
         resources.push(timing.report(&timeline.resource(&session.first_post)));
         resources.extend(
@@ -77,7 +77,7 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
                 .iter()
                 .map(|fetch| timing.report(&timeline.resource(fetch))),
         );
-        options.insert(timing.option.clone(), JsValue::Array(resources));
+        options.insert(timing.option.clone(), JsValue::Array(resources.clone()));
     }
     // The sender logged the first POST after sending it.
     if let Some(log) = &merged.state.post_log {
@@ -146,7 +146,13 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         plaintext.len() > plan.probes().len(),
         "the assembled payload holds nothing besides records"
     );
-    payload::append_send_time_at(&mut plaintext, &merged.state, &options, schedule.send_at);
+    let elapsed = merged
+        .state
+        .elapsed
+        .as_ref()
+        .and_then(|sender| options.get(&sender.mark)?.as_i64())
+        .map_or(0, |mark| schedule.send_at - mark);
+    payload::append_send_time(&mut plaintext, &merged.state, &options, &resources, elapsed);
     let serialized_body = if let Some(initial) = session.encoder.initial_serialization() {
         let mut prefix = [0u8; 8];
         getrandom::fill(&mut prefix).context("drawing the second payload prefix")?;

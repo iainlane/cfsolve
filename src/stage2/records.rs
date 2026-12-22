@@ -1024,8 +1024,10 @@ fn main_value(
         let from_first = first_payload
             .get(name)
             .filter(|value| !value.is_undefined() && node_compat(node, value).is_some());
-        let candidate = if index == 1 || index == 38 {
+        let candidate = if index == 38 {
             from_first.or(from_payload)
+        } else if index == 1 {
+            from_payload.or(from_first)
         } else {
             from_payload
         };
