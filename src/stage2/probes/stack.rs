@@ -247,7 +247,11 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
                 .or_else(|| decoded_result_field(features, header))?;
             let echo = features.iter().any(|text| text == "window").then(|| Echo {
                 field: "echo".into(),
-                candidates: BTreeSet::from([result.clone()]),
+                candidates: features
+                    .iter()
+                    .filter(|name| vocabulary::is_hex_name(name))
+                    .cloned()
+                    .collect(),
             });
             (result, echo)
         }
