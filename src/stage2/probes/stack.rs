@@ -245,14 +245,17 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
             let result = result_field(features, header)
                 .or_else(|| encoded_result_field(features, header))
                 .or_else(|| decoded_result_field(features, header))?;
-            let echo = features.iter().any(|text| text == "window").then(|| Echo {
-                field: "echo".into(),
-                candidates: features
-                    .iter()
-                    .filter(|name| vocabulary::is_hex_name(name))
-                    .cloned()
-                    .collect(),
-            });
+            let echo = features
+                .iter()
+                .any(|text| text == "window" || text == "globalThis")
+                .then(|| Echo {
+                    field: "echo".into(),
+                    candidates: features
+                        .iter()
+                        .filter(|name| vocabulary::is_hex_name(name))
+                        .cloned()
+                        .collect(),
+                });
             (result, echo)
         }
     };
