@@ -726,9 +726,6 @@ fn probe_value(
     {
         let mut object = JsObject::new();
         for (index, ((_, value), key)) in fields.iter().zip(order).enumerate() {
-            if *reference == 35 && index == 9 {
-                continue;
-            }
             let value = if *reference == 35 && index == 11 {
                 match value {
                     JsValue::String(text) => {
