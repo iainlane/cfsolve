@@ -134,6 +134,11 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
     {
         return None;
     }
+    ordered_fields(probe).or_else(|| rotated_fields(strings))
+}
+
+fn ordered_fields(probe: &ProbeView<'_>) -> Option<Fields> {
+    let strings = probe.session_features;
     let find = |sequence: &[&str]| {
         strings
             .windows(sequence.len())
@@ -205,6 +210,67 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
         .then_some(fields)
 }
 
+fn token_like(text: &str) -> bool {
+    if text.len() == 25 {
+        return text
+            .strip_prefix('_')
+            .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    }
+
+    (5..=6).contains(&text.len())
+        && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        && text.bytes().any(|byte| byte.is_ascii_digit())
+        && text.bytes().any(|byte| byte.is_ascii_alphabetic())
+}
+
+fn rotated_fields(strings: &[String]) -> Option<Fields> {
+    let find = |sequence: &[&str]| {
+        strings
+            .windows(sequence.len())
+            .position(|window| window.iter().zip(sequence).all(|(text, want)| text == want))
+    };
+    let platform = strings.get(find(&["/w"])?.checked_sub(1)?)?.clone();
+    let anchor = find(&["send", "String", "performance", "now"])?;
+    let occurrences = |name: &str| strings.iter().filter(|text| *text == name).count();
+    let distance = |index: usize| {
+        if index < anchor {
+            anchor - index
+        } else {
+            index.saturating_sub(anchor + 3)
+        }
+    };
+    let complete = strings
+        .iter()
+        .enumerate()
+        .filter(|(_, text)| token_like(text) && occurrences(text) >= 2)
+        .filter(|(index, _)| distance(*index) <= 8)
+        .min_by_key(|(index, _)| distance(*index))?
+        .1
+        .clone();
+    let mut remaining = strings
+        .iter()
+        .filter(|text| token_like(text) && **text != complete && **text != platform)
+        .cloned();
+
+    Some(Fields {
+        platform: platform.clone(),
+        status: "status".into(),
+        sent: "sent".into(),
+        received: "received".into(),
+        opened: "opened".into(),
+        round_trips: "round_trips".into(),
+        elapsed: "elapsed".into(),
+        statuses: Statuses {
+            complete: complete.clone(),
+            incomplete: remaining.next()?,
+            timed_out: remaining.next()?,
+            failed_before_open: remaining.next()?,
+            failed_after_open: remaining.next()?,
+            closed: remaining.next()?,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -251,6 +317,50 @@ mod tests {
         assert_eq!(
             js::stringify_object(&fields().collect(&measured)),
             r#"{"ppmO1":"OCCOO7","IGrKf5":"6","JPvF0":"6","IcEa5":"102","UDMx6":"[11.189999997615814,11.449999995529652,11.759999997913837,9.370000004768372,11.850000001490116,10.859999999403954]","RvpHD0":"173"}"#
+        );
+    }
+
+    #[test]
+    fn recognizes_a_reordered_token_feature_layout() {
+        let strings = vec![
+            format!("_{:0>24}", "1"),
+            "send".into(),
+            "String".into(),
+            "performance".into(),
+            "now".into(),
+            format!("_{:0>24}", "2"),
+            format!("_{:0>24}", "3"),
+            "_cf_chl_opt".into(),
+            "platformOpt".into(),
+            "/w".into(),
+            format!("_{:0>24}", "4"),
+            format!("_{:0>24}", "5"),
+            format!("_{:0>24}", "2"),
+            format!("_{:0>24}", "6"),
+            format!("_{:0>24}", "7"),
+            format!("_{:0>24}", "8"),
+            format!("_{:0>24}", "9"),
+        ];
+        let fields = rotated_fields(&strings).expect("rotated layout should be recognized");
+        assert_eq!(
+            serde_json::to_value(&fields).expect("fields serialize"),
+            serde_json::json!({
+                "platform": "platformOpt",
+                "status": "status",
+                "sent": "sent",
+                "received": "received",
+                "opened": "opened",
+                "round_trips": "round_trips",
+                "elapsed": "elapsed",
+                "statuses": {
+                    "complete": format!("_{:0>24}", "2"),
+                    "incomplete": format!("_{:0>24}", "1"),
+                    "timed_out": format!("_{:0>24}", "3"),
+                    "failed_before_open": format!("_{:0>24}", "4"),
+                    "failed_after_open": format!("_{:0>24}", "5"),
+                    "closed": format!("_{:0>24}", "6"),
+                },
+            })
         );
     }
 
