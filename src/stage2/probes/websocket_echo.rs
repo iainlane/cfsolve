@@ -243,7 +243,6 @@ fn rotated_fields(strings: &[String]) -> Option<Fields> {
         .iter()
         .enumerate()
         .filter(|(_, text)| token_like(text) && occurrences(text) >= 2)
-        .filter(|(index, _)| distance(*index) <= 8)
         .min_by_key(|(index, _)| distance(*index))?
         .1
         .clone();
