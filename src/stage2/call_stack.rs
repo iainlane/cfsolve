@@ -19,10 +19,10 @@ use anyhow::{Context, Result, bail};
 use oxc::ast::AstKind;
 use oxc::ast::ast::{
     Argument, ArrayExpression, ArrayExpressionElement, AssignmentExpression, AssignmentTarget,
-    BindingPattern, CallExpression, Class, Expression, FormalParameter, Function, MemberExpression,
-    MethodDefinition, NewExpression, ObjectExpression, ObjectProperty, ObjectPropertyKind,
-    PropertyKind, Statement, SwitchCase, SwitchStatement, ThrowStatement, TryStatement,
-    VariableDeclarator,
+    BindingPattern, CallExpression, Class, ComputedMemberExpression, Expression, FormalParameter,
+    Function, MemberExpression, MethodDefinition, NewExpression, ObjectExpression, ObjectProperty,
+    ObjectPropertyKind, PropertyKind, Statement, SwitchCase, SwitchStatement, ThrowStatement,
+    TryStatement, VariableDeclarator,
 };
 use oxc::ast_visit::{Visit, walk};
 use oxc::semantic::SymbolId;
@@ -533,7 +533,10 @@ impl<'a, 'cases> Machine<'a, 'cases> {
                     site: Site::new(call),
                     passed: Some(call.arguments.len()),
                     listed: false,
-                    slot: Some((table, usize::from(opcode))),
+                    slot: match table {
+                        Holder::Name(binding) => Some((binding, usize::from(opcode))),
+                        Holder::Slot(..) => None,
+                    },
                 };
                 return Ok(Handler {
                     dispatch,
@@ -1141,11 +1144,11 @@ fn is_dispatch_loop(script: &Script<'_>, function: &Body<'_>) -> bool {
 fn table_dispatch_in_body<'a>(
     script: &Script<'a>,
     function: &Body<'a>,
-) -> Option<(&'a CallExpression<'a>, Binding<'a>)> {
+) -> Option<(&'a CallExpression<'a>, Holder<'a>)> {
     struct Tables<'a> {
         js: ast::Script<'a>,
         machine: SymbolId,
-        found: Option<(&'a CallExpression<'a>, Binding<'a>)>,
+        found: Vec<&'a CallExpression<'a>>,
     }
     impl<'a> Visit<'a> for Tables<'a> {
         fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
@@ -1154,19 +1157,17 @@ fn table_dispatch_in_body<'a>(
             walk_property(self, property);
         }
         fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
-            if self.found.is_none()
-                && let [argument] = call.arguments.as_slice()
+            if let [argument] = call.arguments.as_slice()
                 && self
                     .js
                     .refers_to(ast::argument_expression(argument), self.machine)
                 && let Expression::SequenceExpression(sequence) = call.callee.without_parentheses()
                 && let [_, member] = sequence.expressions.as_slice()
-                && let Some(MemberExpression::ComputedMemberExpression(member)) =
+                && let Some(MemberExpression::ComputedMemberExpression(_)) =
                     member.as_member_expression()
-                && let Expression::Identifier(table) = member.object.without_parentheses()
             {
                 let call = self.js.lend(call, AstKind::as_call_expression);
-                self.found = Some((call, self.js.binding(table)));
+                self.found.push(call);
             }
             walk::walk_call_expression(self, call);
         }
@@ -1177,10 +1178,38 @@ fn table_dispatch_in_body<'a>(
     let mut tables = Tables {
         js: script.js(),
         machine,
-        found: None,
+        found: Vec::new(),
     };
     function.visit(&mut tables);
-    tables.found
+    tables.found.into_iter().find_map(|call| {
+        let Expression::SequenceExpression(sequence) = call.callee.without_parentheses() else {
+            return None;
+        };
+        let [_, member] = sequence.expressions.as_slice() else {
+            return None;
+        };
+        let MemberExpression::ComputedMemberExpression(member) = member.as_member_expression()?
+        else {
+            return None;
+        };
+        let table = table_reference(script, member)?;
+        Some((call, table))
+    })
+}
+
+/// The table read by a dispatch call: a binding or a constant slot in a binding.
+fn table_reference<'a>(
+    script: &Script<'a>,
+    member: &ComputedMemberExpression<'a>,
+) -> Option<Holder<'a>> {
+    match member.object.without_parentheses() {
+        Expression::Identifier(name) => Some(Holder::Name(script.js().binding(&name))),
+        expression => {
+            let inner = expression.as_member_expression()?;
+            let (array, index) = script.member_slot(inner)?;
+            Some(Holder::Slot(array, index))
+        }
+    }
 }
 
 struct TableHandler<'a> {
@@ -1190,17 +1219,22 @@ struct TableHandler<'a> {
     frame: Name,
 }
 
-/// Finds the array assigned to a dispatch table binding.
-fn dispatch_table<'a>(script: &Script<'a>, table: Binding<'a>) -> Option<&'a ArrayExpression<'a>> {
+/// Finds the array assigned to a dispatch table binding or array slot.
+fn dispatch_table<'a>(script: &Script<'a>, table: Holder<'a>) -> Option<&'a ArrayExpression<'a>> {
     let js = script.js();
     for node in js.nodes.iter() {
         let AstKind::AssignmentExpression(assignment) = node.kind() else {
             continue;
         };
-        let AssignmentTarget::AssignmentTargetIdentifier(name) = &assignment.left else {
-            continue;
+        let holder = match &assignment.left {
+            AssignmentTarget::AssignmentTargetIdentifier(name) => {
+                Some(Holder::Name(js.binding(name)))
+            }
+            left => assigned_member(left)
+                .and_then(|member| script.member_slot(member))
+                .map(|(array, index)| Holder::Slot(array, index)),
         };
-        if js.binding(name) != table {
+        if holder != Some(table) {
             continue;
         }
         if let Expression::ArrayExpression(found) = assignment.right.without_parentheses() {
@@ -1213,7 +1247,7 @@ fn dispatch_table<'a>(script: &Script<'a>, table: Binding<'a>) -> Option<&'a Arr
 /// Finds the handler at `opcode` in a dispatch table assignment.
 fn table_handler<'a>(
     script: &Script<'a>,
-    table: Binding<'a>,
+    table: Holder<'a>,
     opcode: u8,
 ) -> Option<TableHandler<'a>> {
     let js = script.js();
@@ -1234,7 +1268,9 @@ fn table_handler<'a>(
             })
         }
         Expression::FunctionExpression(function) => {
-            let table_name = js.name(table);
+            let table_name = match table {
+                Holder::Name(binding) | Holder::Slot(binding, _) => js.name(binding),
+            };
             Some(TableHandler {
                 callee: None,
                 scope_name: "",
