@@ -185,6 +185,9 @@ pub(crate) struct RenderedPage {
     pub url: Url,
     pub params: Params,
     pub widget_id: String,
+    /// Whether the page script calls `turnstile.render` rather than the loader rendering a
+    /// markup widget.
+    pub explicit: bool,
     /// The linked Turnstile loader, resolved as a browser resolves `src`; `api.js` reports it
     /// as `au`.
     pub loader_script: Option<Url>,
@@ -361,7 +364,9 @@ impl RenderedPage {
             .expect("host just selected from this tree")
             .append(element("div", &[]))
             .id();
-        Ok(Self::insert(document, container, url, params, widget_id))
+        let mut page = Self::insert(document, container, url, params, widget_id);
+        page.explicit = true;
+        Ok(page)
     }
 
     /// Appends the widget to `container` and summarizes the page around it.
@@ -434,6 +439,7 @@ impl RenderedPage {
             xpath: xpath(wrapper),
         };
         Self {
+            explicit: false,
             loader_script: loader_script(&document, &url),
             custom_element_tags: custom_element_tags(&document),
             root_attributes: document

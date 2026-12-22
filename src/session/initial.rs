@@ -238,7 +238,7 @@ pub(crate) async fn render_page(
         .clone()
         .or_else(|| widget.map(|_| Url::parse(LOADER).expect("the loader URL is valid")))
         .context("page links no Turnstile loader script")?;
-    let (script, _) = fetch_loader(
+    let (mut script, _) = fetch_loader(
         client,
         loader,
         ScriptLoad::Classic,
@@ -248,6 +248,9 @@ pub(crate) async fn render_page(
         Embedding::Site,
     )
     .await?;
+    if rendered.explicit {
+        script.use_explicit_render(client.engine())?;
+    }
     Ok(EmbeddingPage::new(
         sink,
         rendered,
