@@ -789,6 +789,9 @@ fn outer_listener<'a>(script: &Script<'a>, runner: Callee<'a>) -> Option<OuterLi
             continue;
         };
         let host_binding = js.binding(reference);
+        if script.appliers.merged.contains_key(&host_binding) {
+            continue;
+        }
         let Some((_, body)) = script
             .functions
             .iter()
@@ -802,6 +805,9 @@ fn outer_listener<'a>(script: &Script<'a>, runner: Callee<'a>) -> Option<OuterLi
     }
     if hosts.is_empty() {
         for (binding, body) in &script.functions {
+            if script.appliers.merged.contains_key(binding) {
+                continue;
+            }
             if let Some(host) = host_callback_call(script, *binding, body) {
                 hosts.push(host);
             }
