@@ -1688,8 +1688,8 @@
         "_5966ef4cb701532fe63e0a10": true,
         "_6a38313bf48318d21cf0b6b0": 104857600,
         "_14a53bfa915a1f94378dab04": true,
-        "_2838a4ca871766d557d0a96b": "The operation failed for an unknown transient reason (e.g. out of memory).",
-        "_a2fe8f5609b4152875961e24": null
+        "_2838a4ca871766d557d0a96b": null,
+        "_a2fe8f5609b4152875961e24": 0.0
       }
     },
     "12": {
@@ -1720,7 +1720,18 @@
         "_17a81c0d36c074cd4b386d7e": "December at Eastern Standard Time",
         "_494088ea66c42bad2995c568": "Esperanto (Ukraine)",
         "_f19cd18135ec769b63c40cd6": "_a7a33b724246c2cd76718b35, _0128a4afcd8a2d6c1c788473, or _11266006f09b2c1528659a7e",
-        "_11fb6d168eab8b8452404a5d": "21,000 trillion"
+        "_11fb6d168eab8b8452404a5d": "21,000 trillion",
+        "extra_validation_date": [
+          "Value must be 23/11/2001 or earlier.",
+          "Value must be 24/11/2001 or earlier.",
+          "23/11/2001",
+          "23/11/01"
+        ],
+        "extra_validation_time": [
+          "Value must be 23:25:49 or earlier.",
+          "Value must be 23:26:49 or earlier.",
+          "23:25:49"
+        ]
       }
     },
     "15": {
@@ -2108,7 +2119,7 @@
       "duration": 25,
       "fields": {
         "_7e51eaf59eeeac5e1fb1d7ea": false,
-        "_203fe8404885642ab665e522": null,
+        "_203fe8404885642ab665e522": [],
         "_ae028f7a976345c1d1121ccd": "_bb3bb315ea7fb3978d140673",
         "_44d3da7ef1b826ca5cb8e96b": 7,
         "_89960424a0a85186160c6901": true,
@@ -2314,7 +2325,15 @@
           "1125899906842616.2",
           "8.881784197001191e-16"
         ],
-        "_cba14f9a4a2790f91f113d10": 127
+        "_cba14f9a4a2790f91f113d10": 127,
+        "extra_math_3": [
+          1072091890,
+          2602512199
+        ],
+        "extra_math_4": [
+          1071851183,
+          231721648
+        ]
       }
     },
     "27": {
@@ -2711,9 +2730,29 @@
         "_d261feaef8cb6cb7f100487d": false,
         "_71de76abcfba5d048568da33": "navigate",
         "_debf2c25c37059dc35055aca": "",
-        "_1bf13cdc7335ecf37fbbcd3b": [],
         "_928231e15abbce0c77cab282": false,
-        "_4bbda0299b1b94193736bc0b": "[[\"_1dd71342d0072f23ef53b84d\",\"denied\"],[\"_67cf18096873eea07a1454a9\",\"denied\"],[\"_feaa8572221451411ad40e95\",\"denied\"],[\"_45b476f2990a59075ea47dee\",\"denied\"]]"
+        "_4bbda0299b1b94193736bc0b": [
+          [
+            "_1dd71342d0072f23ef53b84d",
+            "denied"
+          ],
+          [
+            "_67cf18096873eea07a1454a9",
+            "denied"
+          ],
+          [
+            "_feaa8572221451411ad40e95",
+            "denied"
+          ],
+          [
+            "_45b476f2990a59075ea47dee",
+            "denied"
+          ]
+        ],
+        "extra_battery_charging": true,
+        "extra_battery_charging_time": 1800,
+        "extra_battery_discharging_time": -1,
+        "extra_battery_level": 0.96
       }
     },
     "36": {
@@ -3658,7 +3697,9 @@
         "_b83674c4095f52fc4086ac3a": [
           "e4ceffd6e4cfff84e4d0ff32e4d1ffdf",
           1
-        ]
+        ],
+        "extra_graphics_17": "",
+        "extra_graphics_18": null
       },
       "late": [
         "_ebe303c8428d26a3b1ef62a9",
