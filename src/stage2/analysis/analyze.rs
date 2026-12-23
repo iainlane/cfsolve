@@ -198,6 +198,12 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
                 );
             }
         }
+        let mut slot_literals = JsObject::new();
+        if reference == Some(35)
+            && let Some(token) = environment_literal(&index, &raw.features)
+        {
+            slot_literals.insert("2".into(), JsValue::String(token));
+        }
         probes.push(Probe {
             index: raw.index,
             token: raw.token,
@@ -206,6 +212,7 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
             features: raw.features,
             writes: raw.writes,
             replay_literals,
+            slot_literals,
         });
         evidence.push(ProbeEvidence {
             states: raw.states,
@@ -245,6 +252,49 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
     })
 }
 
+/// Recovers the environment probe's hidden gamepads token. The token is loaded only on the
+/// SecurityError branch, which normal feature discovery does not walk.
+fn environment_literal(index: &Index, features: &[String]) -> Option<String> {
+    let mut security = BTreeSet::new();
+    let mut gamepads = BTreeSet::new();
+    for (pc, effect) in index.effects_in(..) {
+        let mut is_security = false;
+        let mut is_gamepads = false;
+        effect.visit_terms(&mut |term| match term.string() {
+            Some("SecurityError") => is_security = true,
+            Some("getGamepads") => is_gamepads = true,
+            _ => {}
+        });
+        if !is_security && !is_gamepads {
+            continue;
+        }
+        let Some(entry) = index.entry_at_or_before(pc) else {
+            continue;
+        };
+        if is_security {
+            security.insert(entry);
+        }
+        if is_gamepads {
+            gamepads.insert(entry);
+        }
+    }
+    let owners: Vec<u32> = security.intersection(&gamepads).copied().collect();
+    let owner = candidates::exactly_one(owners, "environment probe function").ok()?;
+    let known: BTreeSet<&str> = features.iter().map(String::as_str).collect();
+    let mut literals = BTreeSet::new();
+    for (_, effect) in index.effects_in(index.function_at(owner)) {
+        effect.visit_terms(&mut |term| {
+            if let Some(text) = term.string()
+                && vocabulary::is_hex_name(text)
+                && !known.contains(text)
+            {
+                literals.insert(text.to_owned());
+            }
+        });
+    }
+    candidates::exactly_one(literals, "environment probe hidden literal").ok()
+}
+
 /// The early audit runs in the worker-navigator continuation if that probe has finished.
 /// Synchronous probes between the worker and the audit do not replace that continuation.
 /// Without a preceding worker, the iframe callback remains the controller frame.
@@ -256,4 +306,55 @@ fn controller_frame(index: &Index<'_>, evidence: &[ProbeEvidence], push: &str) -
         probe.reference.and_then(Kind::from_reference) == Some(Kind::WorkerNavigator)
     })?;
     controller::controller_trace(index, push, worker.function.pc)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::vm::{Constant, Effect, Exit, Instruction, Listing, Path, Position, Term};
+
+    fn literal(pc: u32, text: &str, register: u8) -> (u32, Instruction) {
+        (
+            pc,
+            Instruction {
+                pc,
+                key: 0,
+                opcode: 0,
+                paths: vec![Path {
+                    conditions: Vec::new(),
+                    effects: vec![Effect::Set(
+                        register,
+                        Term::Const(Constant::String(text.to_owned())),
+                    )],
+                    exit: Exit::Next { pc: pc + 1, key: 0 },
+                }],
+            },
+        )
+    }
+
+    #[test]
+    fn environment_hidden_literal_is_the_token_absent_from_features() {
+        let mut instructions = BTreeMap::new();
+        for (pc, instruction) in [
+            literal(100, "SecurityError", 1),
+            literal(101, "getGamepads", 2),
+            literal(102, "_aaaaaaaaaaaaaaaaaaaaaaaa", 3),
+            literal(103, "_bbbbbbbbbbbbbbbbbbbbbbbb", 4),
+        ] {
+            instructions.insert(pc, instruction);
+        }
+        let listing = Listing {
+            instructions,
+            functions: vec![Position::new(100, 0)],
+            ..Listing::default()
+        };
+        let index = Index::new(&listing);
+        let features = vec!["_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned()];
+        assert_eq!(
+            environment_literal(&index, &features),
+            Some("_aaaaaaaaaaaaaaaaaaaaaaaa".to_owned())
+        );
+    }
 }

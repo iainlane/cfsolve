@@ -131,6 +131,10 @@ pub struct Probe {
     /// Session literals recovered from result writes that cannot be replayed unchanged.
     #[serde(default)]
     pub replay_literals: JsObject,
+    /// Response-slot literal values recovered from branches that the probe's features do not
+    /// contain.
+    #[serde(default)]
+    pub slot_literals: JsObject,
 }
 
 impl Probe {
@@ -318,6 +322,7 @@ impl ProbePlan {
                 probe.operation.as_ref(),
                 self.vocabulary(),
                 probe.position(),
+                &probe.slot_literals,
             )?;
             let value = rename_nested(value, self.vocabulary(), probe.position());
             let value = align_to_schema(&schema.schema, value);
@@ -615,6 +620,7 @@ fn probe_value(
     operation: Option<&crate::stage2::registry::Operation>,
     vocabulary: &Vocabulary,
     position: usize,
+    slot_literals: &JsObject,
 ) -> Result<JsValue> {
     let slots = schema_slots(&schema.schema)?;
     if let Some(crate::stage2::registry::Operation::ParentInfo { fields: parent }) = operation {
@@ -754,6 +760,11 @@ fn probe_value(
                 (*value).clone()
             };
             object.insert(key.to_string(), value);
+        }
+        for (slot, value) in slot_literals {
+            if slot.parse::<u64>().is_ok_and(|key| keys.contains(&key)) {
+                object.insert(slot.clone(), value.clone());
+            }
         }
         return Ok(JsValue::Object(object));
     }
