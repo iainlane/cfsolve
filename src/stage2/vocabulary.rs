@@ -50,7 +50,7 @@ struct Names {
 
 struct BridgeData {
     old_to_fresh: HashMap<usize, HashMap<String, String>>,
-    targets: HashMap<String, Context>,
+    fresh_probes: HashMap<usize, Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -65,24 +65,19 @@ struct RawBridge {
 static BRIDGE: LazyLock<BridgeData> = LazyLock::new(|| {
     let raw: RawBridge =
         serde_json::from_str(include_str!("g_bridge.json")).expect("the g-build bridge is valid");
-    let mut probes = HashMap::new();
-    let mut targets: HashSet<String> = HashSet::new();
-    let mut fresh = HashMap::new();
-    for (reference, old_to_fresh) in raw.old_to_fresh {
-        let Ok(reference) = reference.parse::<usize>() else {
-            continue;
-        };
-        targets.extend(old_to_fresh.values().cloned());
-        if let Some(features) = raw.fresh_probes.get(&reference.to_string()) {
-            add_contexts(&mut fresh, features, reference);
-        }
-        probes.insert(reference, old_to_fresh);
-    }
-    fresh.retain(|token, _| targets.contains(token));
-    finish_contexts(&mut fresh);
+    let old_to_fresh = raw
+        .old_to_fresh
+        .into_iter()
+        .filter_map(|(reference, map)| reference.parse::<usize>().ok().map(|r| (r, map)))
+        .collect();
+    let fresh_probes = raw
+        .fresh_probes
+        .into_iter()
+        .filter_map(|(reference, features)| reference.parse::<usize>().ok().map(|r| (r, features)))
+        .collect();
     BridgeData {
-        old_to_fresh: probes,
-        targets: fresh,
+        old_to_fresh,
+        fresh_probes,
     }
 });
 
@@ -92,8 +87,9 @@ struct Context {
     norm: f64,
 }
 
-fn add_contexts(result: &mut HashMap<String, Context>, features: &[String], reference: usize) {
+fn contexts(features: &[String]) -> HashMap<String, Context> {
     const WINDOW: usize = 8;
+    let mut result: HashMap<String, Context> = HashMap::new();
     for (position, text) in features.iter().enumerate() {
         if !is_hex_name(text) {
             continue;
@@ -109,11 +105,12 @@ fn add_contexts(result: &mut HashMap<String, Context>, features: &[String], refe
             if other.is_empty() || is_hex_name(other) {
                 continue;
             }
-            let offset = neighbour as isize - position as isize;
-            let key = format!("{reference}:{offset}:{other}");
-            *context.weights.entry(key).or_default() += 1.0;
+            let weight = 1.0 / (position.abs_diff(neighbour) as f64 + 1.0);
+            *context.weights.entry(other.clone()).or_default() += weight;
         }
     }
+    finish_contexts(&mut result);
+    result
 }
 
 fn finish_contexts(contexts: &mut HashMap<String, Context>) {
@@ -137,6 +134,55 @@ fn similarity(left: &Context, right: &Context) -> f64 {
         .map(|(text, weight)| weight * right.weights.get(text).unwrap_or(&0.0))
         .sum::<f64>();
     dot / (left.norm * right.norm)
+}
+
+struct TokenRun {
+    start: usize,
+    length: usize,
+}
+
+fn token_runs(features: &[String]) -> Vec<TokenRun> {
+    let mut runs = Vec::new();
+    let mut start = 0;
+    while start < features.len() {
+        if !is_hex_name(&features[start]) {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < features.len() && is_hex_name(&features[end]) {
+            end += 1;
+        }
+        if end - start >= 5 {
+            runs.push(TokenRun {
+                start,
+                length: end - start,
+            });
+        }
+        start = end;
+    }
+    runs
+}
+
+fn run_context<'a>(features: &'a [String], run: &TokenRun) -> HashSet<&'a str> {
+    let mut context = HashSet::new();
+    let before = run.start.saturating_sub(8);
+    for text in &features[before..run.start] {
+        if !is_hex_name(text) && !text.is_empty() {
+            context.insert(text.as_str());
+        }
+    }
+    let after = (run.start + run.length + 8).min(features.len());
+    for text in &features[run.start + run.length..after] {
+        if !is_hex_name(text) && !text.is_empty() {
+            context.insert(text.as_str());
+        }
+    }
+    context
+}
+
+fn run_similarity(left: &HashSet<&str>, right: &HashSet<&str>) -> usize {
+    left.intersection(right).count()
 }
 
 type Votes<'text> = HashMap<(&'text str, &'text str), usize>;
@@ -218,7 +264,6 @@ impl Vocabulary {
     }
 
     fn apply_bridge<S: AsRef<[String]>>(&mut self, session: &[S]) {
-        let mut live = HashMap::new();
         let mut probe_counts: HashMap<String, usize> = HashMap::new();
         for features in session {
             let seen: HashSet<&str> = features
@@ -235,63 +280,113 @@ impl Vocabulary {
             let Some(partner) = self.partners.get(index).copied().flatten() else {
                 continue;
             };
-            if BRIDGE.old_to_fresh.contains_key(&partner) {
-                add_contexts(&mut live, features.as_ref(), partner);
-            }
-        }
-        live.retain(|token, _| {
-            probe_counts
-                .get(token)
-                .is_some_and(|count| count * 2 < session.len())
-        });
-        if live.is_empty() {
-            return;
-        }
-        finish_contexts(&mut live);
-        let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
-        for (target, fresh) in &BRIDGE.targets {
-            for (token, context) in &live {
-                candidates.push((similarity(fresh, context), target.as_str(), token.as_str()));
-            }
-        }
-        candidates.sort_by(
-            |(left_score, left_target, left_token), (right_score, right_target, right_token)| {
-                right_score
-                    .total_cmp(left_score)
-                    .then_with(|| left_target.cmp(right_target))
-                    .then_with(|| left_token.cmp(right_token))
-            },
-        );
-        let mut fresh_to_live: HashMap<&str, &str> = HashMap::new();
-        let mut used_live: HashSet<&str> = HashSet::new();
-        for (score, target, token) in candidates {
-            if fresh_to_live.contains_key(target) {
-                continue;
-            }
-            let _ = score;
-            if used_live.insert(token) {
-                fresh_to_live.insert(target, token);
-            }
-        }
-        for (index, features) in session.iter().enumerate() {
-            let Some(partner) = self.partners.get(index).copied().flatten() else {
-                continue;
-            };
             let Some(old_to_fresh) = BRIDGE.old_to_fresh.get(&partner) else {
                 continue;
             };
-            if features.as_ref().is_empty() {
+            let Some(fresh_features) = BRIDGE.fresh_probes.get(&partner) else {
+                continue;
+            };
+            let live_features = features.as_ref();
+            let live_context = contexts(live_features);
+            let available: HashSet<&str> = live_context
+                .keys()
+                .map(String::as_str)
+                .filter(|token| {
+                    probe_counts
+                        .get(*token)
+                        .is_some_and(|count| count * 2 < session.len())
+                })
+                .collect();
+            if available.is_empty() {
                 continue;
             }
-            for (old, fresh) in old_to_fresh {
-                let Some(live) = fresh_to_live.get(fresh.as_str()) else {
+            let fresh_context = contexts(fresh_features);
+            let targets: HashSet<&str> = old_to_fresh
+                .values()
+                .map(String::as_str)
+                .filter(|target| fresh_context.contains_key(*target))
+                .collect();
+            if targets.is_empty() {
+                continue;
+            }
+            let mut mapped: HashMap<&str, &str> = HashMap::new();
+            let fresh_runs = token_runs(fresh_features);
+            let live_runs = token_runs(live_features);
+            let mut matched_runs: HashSet<usize> = HashSet::new();
+            for fresh_run in &fresh_runs {
+                let fresh_context = run_context(fresh_features, fresh_run);
+                let best = live_runs
+                    .iter()
+                    .enumerate()
+                    .filter(|(run_index, live_run)| {
+                        !matched_runs.contains(run_index)
+                            && live_run.length.abs_diff(fresh_run.length) <= 1
+                    })
+                    .max_by(|(left_index, left), (right_index, right)| {
+                        run_similarity(&fresh_context, &run_context(live_features, left))
+                            .cmp(&run_similarity(
+                                &fresh_context,
+                                &run_context(live_features, right),
+                            ))
+                            .then_with(|| left.length.cmp(&right.length))
+                            .then_with(|| right_index.cmp(left_index))
+                    });
+                let Some((live_index, live_run)) = best else {
                     continue;
                 };
-                if *live != old {
-                    let names = &mut self.probes[index];
-                    names.to_session.insert(old.clone(), (*live).to_owned());
-                    names.to_reference.retain(|_, reference| reference != old);
+                matched_runs.insert(live_index);
+                let length = fresh_run.length.min(live_run.length);
+                for offset in 0..length {
+                    let fresh = fresh_features[fresh_run.start + offset].as_str();
+                    let live = live_features[live_run.start + offset].as_str();
+                    if available.contains(live) {
+                        mapped.insert(fresh, live);
+                    }
                 }
+            }
+            let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
+            for target in &targets {
+                if mapped.contains_key(*target) {
+                    continue;
+                }
+                let Some(fresh) = fresh_context.get(*target) else {
+                    continue;
+                };
+                for token in &available {
+                    let Some(context) = live_context.get(*token) else {
+                        continue;
+                    };
+                    candidates.push((similarity(fresh, context), *target, *token));
+                }
+            }
+            candidates.sort_by(
+                |(left_score, left_target, left_token),
+                 (right_score, right_target, right_token)| {
+                    right_score
+                        .total_cmp(left_score)
+                        .then_with(|| left_target.cmp(right_target))
+                        .then_with(|| left_token.cmp(right_token))
+                },
+            );
+            let mut used_live: HashSet<&str> = mapped.values().copied().collect();
+            for (_, target, token) in candidates {
+                if mapped.contains_key(target) {
+                    continue;
+                }
+                if used_live.insert(token) {
+                    mapped.insert(target, token);
+                }
+            }
+            for (old, fresh) in old_to_fresh {
+                let Some(live) = mapped.get(fresh.as_str()) else {
+                    continue;
+                };
+                if *live == old {
+                    continue;
+                }
+                let names = &mut self.probes[index];
+                names.to_session.insert(old.clone(), (*live).to_owned());
+                names.to_reference.retain(|_, reference| reference != old);
             }
         }
     }
