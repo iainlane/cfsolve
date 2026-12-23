@@ -2474,10 +2474,10 @@ fn applier<'a>(function: &Body<'a>, constants: &Constants<'a>) -> Option<Selecti
             return false;
         };
         member(call.callee.without_parentheses()).is_some()
-            && is(constants.binding(ast::argument_expression(first)), applied)
+            && is(copies.resolve(ast::argument_expression(first)), applied)
             && rest
                 .first()
-                .is_some_and(|list| is(constants.binding(ast::argument_expression(third)), list))
+                .is_some_and(|list| is(copies.resolve(ast::argument_expression(third)), list))
     };
     let cases: Vec<(f64, Site)> = switch
         .cases
@@ -3191,6 +3191,7 @@ mod tests {
         for source in [
             "function j(s,f,a){switch(5^s){case 6:return Reflect.apply(f,void 0,a)}}",
             "function j(s,f,a,e,c,n){switch(e={},c=`apply`,n=[s],5^n[0]){case 6:return Reflect[c](f,void 0,a)}}",
+            "function j(s,f,a,g,h){switch(s=[s],5^s[0]){case 6:return(g=[f,a],h=[f,a],Reflect.apply(g[0],void 0,h[1]))}}",
             "var j;j=function(s,f,a){switch(5^s){case 6:return Reflect.apply(f,void 0,a)}}",
         ] {
             with_script(source, |script| {
