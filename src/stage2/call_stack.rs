@@ -1707,8 +1707,8 @@ struct RunFunction<'a> {
     machine: SymbolId,
 }
 
-/// Finds the run function in builds whose program runner is a five-parameter function that
-/// constructs the VM and calls the run function from an arrow or direct call.
+/// Finds the run function in builds whose program runner constructs the VM and calls the run
+/// function from an arrow or direct call. Some builds add a leading selector parameter.
 fn declared_runner<'a>(script: &Script<'a>) -> Result<(Callee<'a>, &'a str)> {
     let js = script.js();
     let holder = |expression: &Expression<'a>| -> Option<Holder<'a>> {
@@ -1724,7 +1724,7 @@ fn declared_runner<'a>(script: &Script<'a>) -> Result<(Callee<'a>, &'a str)> {
         let AstKind::Function(function) = node.kind() else {
             continue;
         };
-        if function.params.items.len() != 5 {
+        if !(5..=6).contains(&function.params.items.len()) {
             continue;
         }
         let Some(body_node) = function.body.as_deref() else {
@@ -1774,10 +1774,11 @@ fn declared_runner<'a>(script: &Script<'a>) -> Result<(Callee<'a>, &'a str)> {
                 let Some(handed) = handed(Arguments::of(call), &target) else {
                     continue;
                 };
-                let [Operand::Expression(first), _, _, _] = handed[..] else {
-                    continue;
-                };
-                if holder(first) == Some(machine) {
+                let passes_machine = handed.iter().any(|operand| match operand {
+                    Operand::Expression(expression) => holder(expression) == Some(machine),
+                    _ => false,
+                });
+                if passes_machine {
                     run = Some((callee, class));
                     break;
                 }
