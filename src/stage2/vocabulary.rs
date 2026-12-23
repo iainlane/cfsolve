@@ -87,26 +87,39 @@ struct Context {
     norm: f64,
 }
 
+fn hex_names(text: &str) -> Vec<&str> {
+    const LENGTH: usize = 25;
+    if is_hex_name(text) {
+        return vec![text];
+    }
+    text.match_indices('_')
+        .filter_map(|(at, _)| text.get(at..at + LENGTH).filter(|name| is_hex_name(name)))
+        .collect()
+}
+
 fn contexts(features: &[String]) -> HashMap<String, Context> {
     const WINDOW: usize = 8;
+    let names: Vec<Vec<&str>> = features.iter().map(|text| hex_names(text)).collect();
     let mut result: HashMap<String, Context> = HashMap::new();
-    for (position, text) in features.iter().enumerate() {
-        if !is_hex_name(text) {
+    for position in 0..features.len() {
+        if names[position].is_empty() {
             continue;
         }
-        let context = result.entry(text.clone()).or_default();
         let start = position.saturating_sub(WINDOW);
         let end = (position + WINDOW).min(features.len().saturating_sub(1));
-        for neighbour in start..=end {
-            if neighbour == position {
-                continue;
+        for name in &names[position] {
+            let context = result.entry((*name).to_owned()).or_default();
+            for neighbour in start..=end {
+                if neighbour == position || !names[neighbour].is_empty() {
+                    continue;
+                }
+                let other = &features[neighbour];
+                if other.is_empty() {
+                    continue;
+                }
+                let weight = 1.0 / (position.abs_diff(neighbour) as f64 + 1.0);
+                *context.weights.entry(other.clone()).or_default() += weight;
             }
-            let other = &features[neighbour];
-            if other.is_empty() || is_hex_name(other) {
-                continue;
-            }
-            let weight = 1.0 / (position.abs_diff(neighbour) as f64 + 1.0);
-            *context.weights.entry(other.clone()).or_default() += weight;
         }
     }
     finish_contexts(&mut result);
@@ -143,7 +156,9 @@ struct TokenRun {
 
 fn feature_counts(features: &[String]) -> HashMap<&str, usize> {
     features.iter().fold(HashMap::new(), |mut counts, text| {
-        *counts.entry(text.as_str()).or_default() += 1;
+        for name in hex_names(text) {
+            *counts.entry(name).or_default() += 1;
+        }
         counts
     })
 }
@@ -225,13 +240,15 @@ fn anchored_tokens<'a>(
                     let live = live_features[live_block.start + offset].as_str();
                     fresh_counts.get(fresh) == live_counts.get(live)
                 });
+                if !counts_match {
+                    continue;
+                }
                 let live_token = live_features[live_block.start].as_str();
                 let score = live_contexts
                     .get(live_token)
                     .map_or(0.0, |context| similarity(fresh_context, context));
                 anchored.push((
                     usize::from(before) + usize::from(after),
-                    usize::from(counts_match),
                     score,
                     fresh_index,
                     live_index,
@@ -243,15 +260,15 @@ fn anchored_tokens<'a>(
         right
             .0
             .cmp(&left.0)
-            .then_with(|| right.1.cmp(&left.1))
-            .then_with(|| right.2.total_cmp(&left.2))
+            .then_with(|| right.1.total_cmp(&left.1))
+            .then_with(|| right.2.cmp(&left.2))
             .then_with(|| right.3.cmp(&left.3))
-            .then_with(|| right.4.cmp(&left.4))
     });
     let mut used_fresh_blocks = HashSet::new();
     let mut used_live_blocks = HashSet::new();
     let mut mapped = HashMap::new();
-    for (_, _, _, fresh_index, live_index) in anchored {
+    let mut used_live_tokens = HashSet::new();
+    for (_, _, fresh_index, live_index) in anchored {
         if !used_fresh_blocks.insert(fresh_index) || !used_live_blocks.insert(live_index) {
             continue;
         }
@@ -260,8 +277,13 @@ fn anchored_tokens<'a>(
         for offset in 0..fresh_block.length {
             let fresh = fresh_features[fresh_block.start + offset].as_str();
             let live = live_features[live_block.start + offset].as_str();
-            if available.contains(live) {
+            if targets.contains(fresh)
+                && available.contains(live)
+                && !mapped.contains_key(fresh)
+                && !used_live_tokens.contains(live)
+            {
                 mapped.insert(fresh, live);
+                used_live_tokens.insert(live);
             }
         }
     }
@@ -396,8 +418,7 @@ impl Vocabulary {
             let seen: HashSet<&str> = features
                 .as_ref()
                 .iter()
-                .map(String::as_str)
-                .filter(|text| is_hex_name(text))
+                .flat_map(|text| hex_names(text))
                 .collect();
             for token in seen {
                 *probe_counts.entry(token.to_owned()).or_default() += 1;
@@ -436,7 +457,10 @@ impl Vocabulary {
             if targets.is_empty() {
                 continue;
             }
+            let fresh_counts = feature_counts(fresh_features);
+            let live_counts = feature_counts(live_features);
             let mut mapped = anchored_tokens(fresh_features, live_features, &targets, &available);
+            let mut used_live: HashSet<&str> = mapped.values().copied().collect();
             let fresh_runs = token_runs(fresh_features);
             let live_runs = token_runs(live_features);
             let mut matched_runs: HashSet<usize> = HashSet::new();
@@ -466,13 +490,19 @@ impl Vocabulary {
                 for offset in 0..length {
                     let fresh = fresh_features[fresh_run.start + offset].as_str();
                     let live = live_features[live_run.start + offset].as_str();
-                    if available.contains(live) {
-                        mapped.entry(fresh).or_insert(live);
+                    let fresh_count = fresh_counts.get(fresh).copied().unwrap_or_default();
+                    let live_count = live_counts.get(live).copied().unwrap_or_default();
+                    if targets.contains(fresh)
+                        && fresh_count == live_count
+                        && available.contains(live)
+                        && !mapped.contains_key(fresh)
+                        && !used_live.contains(live)
+                    {
+                        mapped.insert(fresh, live);
+                        used_live.insert(live);
                     }
                 }
             }
-            let fresh_counts = feature_counts(fresh_features);
-            let live_counts = feature_counts(live_features);
             let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
             for target in &targets {
                 if mapped.contains_key(*target) {
@@ -486,13 +516,10 @@ impl Vocabulary {
                     let Some(context) = live_context.get(*token) else {
                         continue;
                     };
-                    let count = live_counts.get(*token).copied().unwrap_or_default();
+                    if live_counts.get(*token).copied().unwrap_or_default() != fresh_count {
+                        continue;
+                    }
                     let score = similarity(fresh, context);
-                    let score = if count == fresh_count {
-                        score
-                    } else {
-                        score * 0.5
-                    };
                     candidates.push((score, *target, *token));
                 }
             }
@@ -505,7 +532,6 @@ impl Vocabulary {
                         .then_with(|| left_token.cmp(right_token))
                 },
             );
-            let mut used_live: HashSet<&str> = mapped.values().copied().collect();
             for (_, target, token) in candidates {
                 if mapped.contains_key(target) {
                     continue;
@@ -1149,6 +1175,7 @@ mod tests {
 #[cfg(test)]
 mod anchored_tests {
     use super::*;
+    use crate::js::json;
 
     fn token(digit: char) -> String {
         format!("_{}", digit.to_string().repeat(24))
@@ -1237,5 +1264,39 @@ mod anchored_tests {
         let mapped = anchored_tokens(&fresh, &live, &targets, &available);
         let expected = token('3');
         assert_eq!(mapped.get(token('a').as_str()), Some(&expected.as_str()));
+    }
+    #[test]
+    fn hex_names_finds_embedded_rule_names() {
+        let name = format!("_{}", "a".repeat(24));
+        let rule = format!(".{name} {{ color: red; }}");
+        assert_eq!(hex_names(&rule), [name.as_str()]);
+        assert_eq!(hex_names(&name), [name.as_str()]);
+    }
+
+    #[test]
+    fn bridge_maps_embedded_selector_names() {
+        let old = "_c806a4f4b4a918ebf8b90c67";
+        let fresh = "_e786092da1a66d9c92794fb1";
+        let live = "_1234567890abcdef12345678";
+        let fresh_features = &BRIDGE.fresh_probes[&31];
+        let live_features: Vec<String> = fresh_features
+            .iter()
+            .map(|text| text.replace(fresh, live))
+            .collect();
+        let session = [live_features, Vec::new(), Vec::new()];
+        let mut vocabulary = Vocabulary {
+            global: Names::default(),
+            probes: vec![Names::default(), Names::default(), Names::default()],
+            partners: vec![Some(31), None, None],
+            candidates: vec![None; 3],
+        };
+        vocabulary.apply_bridge(&session);
+        assert_eq!(vocabulary.to_session(0, old), live);
+        let mut object = JsObject::from_iter([("rule".into(), json!(format!(".{old} {{}}")))]);
+        vocabulary.rewrite_to_session(0, &mut object);
+        assert_eq!(
+            JsValue::Object(object),
+            json!({"rule": format!(".{live} {{}}")})
+        );
     }
 }
