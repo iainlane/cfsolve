@@ -500,8 +500,17 @@ impl Vocabulary {
                     continue;
                 }
                 let names = &mut self.probes[index];
-                names.to_session.insert(old.clone(), (*live).to_owned());
-                names.to_reference.retain(|_, reference| reference != old);
+                if old_to_fresh
+                    .values()
+                    .filter(|target| *target == fresh)
+                    .count()
+                    == 1
+                {
+                    names.pair((*live).to_owned(), old.clone());
+                } else {
+                    names.to_session.insert(old.clone(), (*live).to_owned());
+                    names.to_reference.retain(|_, reference| reference != old);
+                }
             }
         }
     }
