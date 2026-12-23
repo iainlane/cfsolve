@@ -403,10 +403,16 @@ async fn request(
             let outcome = async {
                 let response = fetched.await?;
                 let status = response.status();
+                let receipt = response
+                    .headers()
+                    .get("cf-chl-request-receipt")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
                 anyhow::Ok(private_token::WorkerOutcome::Response {
                     ok: status.is_success(),
                     status: status.as_u16(),
                     text: response.text().await?,
+                    receipt,
                 })
             }
             .await

@@ -34,8 +34,15 @@ pub struct Fields {
 
 /// How the worker's fetch settled.
 pub enum WorkerOutcome {
-    Response { ok: bool, status: u16, text: String },
-    Rejected { worker_error: String },
+    Response {
+        ok: bool,
+        status: u16,
+        text: String,
+        receipt: Option<String>,
+    },
+    Rejected {
+        worker_error: String,
+    },
 }
 
 pub struct Measurement {
@@ -77,8 +84,18 @@ impl Fields {
             String::from_utf16(&units).context("PAT substring ends in an unpaired surrogate")
         };
         match &input.outcome {
-            WorkerOutcome::Response { ok, status, text } => {
-                let result = truncate(text)?;
+            WorkerOutcome::Response {
+                ok,
+                status,
+                text,
+                receipt,
+            } => {
+                let result = truncate(
+                    receipt
+                        .as_deref()
+                        .filter(|receipt| !receipt.is_empty())
+                        .unwrap_or(text),
+                )?;
                 let error = if *ok {
                     None
                 } else {
@@ -165,7 +182,9 @@ fn status_prefix(features: &[String]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::status_prefix;
+    use super::{Fields, Measurement, WorkerOutcome, status_prefix};
+    use crate::js::json;
+    use crate::stage2::reference::SHARED_RESULT;
 
     #[test]
     fn recovers_the_error_prefix_from_the_parent_handler() {
@@ -174,5 +193,29 @@ mod tests {
             .map(str::to_owned)
             .collect();
         assert_eq!(status_prefix(&features), Some("_prefix".to_owned()));
+    }
+
+    #[test]
+    fn reads_the_response_receipt_instead_of_the_short_body() -> anyhow::Result<()> {
+        let fields = Fields {
+            token_value: "token".into(),
+            timestamp_value: "1".into(),
+            url_path: "/pat/".into(),
+            platform_property: "platform".into(),
+            status_prefix: "status_".into(),
+        };
+        let measurement = Measurement {
+            outcome: WorkerOutcome::Response {
+                ok: false,
+                status: 401,
+                text: "J".into(),
+                receipt: Some("receipt".into()),
+            },
+            started_ms: 1,
+            finished_ms: 2,
+        };
+        let record = fields.collect(&measurement)?;
+        assert_eq!(record.get(SHARED_RESULT), Some(&json!("receipt")));
+        Ok(())
     }
 }
