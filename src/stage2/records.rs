@@ -1067,8 +1067,6 @@ fn main_value(
             object.insert(index.to_string(), json!(trace_id));
         } else if index == 39 {
             object.insert(index.to_string(), json!(session_id));
-        } else if index == 46 {
-            object.insert(index.to_string(), json!(21));
         } else if index == 52 {
             object.insert(index.to_string(), json!(0));
         } else if index == 45 {
@@ -1173,5 +1171,19 @@ mod tests {
         let supplied = Options::from_iter([("random_nonce_option".into(), json!("supplied"))]);
         assert_eq!(plan.selector_log(&supplied), ["window.frameElement"]);
         assert_eq!(plan.selector_log(&Options::new()), queried);
+    }
+    #[test]
+    fn main_payload_keeps_the_recorded_error_message_length() -> anyhow::Result<()> {
+        let schema = serde_json::json!([16, [[46, [1]]], 0]);
+        let mut fields: Vec<String> = (0..47).map(|_| "unused".to_owned()).collect();
+        fields[46] = "error_length".to_owned();
+        let payload = Payload::from_iter([("error_length".to_owned(), json!(61))]);
+        let first = Payload::new();
+        let value = main_value(&schema, &fields, &payload, &first, "", 0, "", "")?;
+        assert_eq!(
+            value.as_object().and_then(|object| object.get("46")),
+            Some(&json!(61))
+        );
+        Ok(())
     }
 }
