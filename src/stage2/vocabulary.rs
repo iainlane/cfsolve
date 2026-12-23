@@ -219,6 +219,18 @@ impl Vocabulary {
 
     fn apply_bridge<S: AsRef<[String]>>(&mut self, session: &[S]) {
         let mut live = HashMap::new();
+        let mut probe_counts: HashMap<String, usize> = HashMap::new();
+        for features in session {
+            let seen: HashSet<&str> = features
+                .as_ref()
+                .iter()
+                .map(String::as_str)
+                .filter(|text| is_hex_name(text))
+                .collect();
+            for token in seen {
+                *probe_counts.entry(token.to_owned()).or_default() += 1;
+            }
+        }
         for (index, features) in session.iter().enumerate() {
             let Some(partner) = self.partners.get(index).copied().flatten() else {
                 continue;
@@ -227,6 +239,11 @@ impl Vocabulary {
                 add_contexts(&mut live, features.as_ref(), partner);
             }
         }
+        live.retain(|token, _| {
+            probe_counts
+                .get(token)
+                .is_some_and(|count| count * 2 < session.len())
+        });
         if live.is_empty() {
             return;
         }
@@ -248,9 +265,10 @@ impl Vocabulary {
         let mut fresh_to_live: HashMap<&str, &str> = HashMap::new();
         let mut used_live: HashSet<&str> = HashSet::new();
         for (score, target, token) in candidates {
-            if score <= 0.02 || fresh_to_live.contains_key(target) {
+            if fresh_to_live.contains_key(target) {
                 continue;
             }
+            let _ = score;
             if used_live.insert(token) {
                 fresh_to_live.insert(target, token);
             }
@@ -269,13 +287,10 @@ impl Vocabulary {
                 let Some(live) = fresh_to_live.get(fresh.as_str()) else {
                     continue;
                 };
-                if !self.probes[index].to_session.contains_key(old)
-                    && !self.global.to_session.contains_key(old)
-                    && *live != old
-                {
-                    self.probes[index]
-                        .to_session
-                        .insert(old.clone(), (*live).to_owned());
+                if *live != old {
+                    let names = &mut self.probes[index];
+                    names.to_session.insert(old.clone(), (*live).to_owned());
+                    names.to_reference.retain(|_, reference| reference != old);
                 }
             }
         }
