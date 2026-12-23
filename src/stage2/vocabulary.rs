@@ -437,6 +437,20 @@ impl Vocabulary {
                     }
                 }
             }
+            let fresh_counts: HashMap<&str, usize> =
+                fresh_features
+                    .iter()
+                    .fold(HashMap::new(), |mut counts, text| {
+                        *counts.entry(text.as_str()).or_default() += 1;
+                        counts
+                    });
+            let live_counts: HashMap<&str, usize> =
+                live_features
+                    .iter()
+                    .fold(HashMap::new(), |mut counts, text| {
+                        *counts.entry(text.as_str()).or_default() += 1;
+                        counts
+                    });
             let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
             for target in &targets {
                 if mapped.contains_key(*target) {
@@ -445,11 +459,19 @@ impl Vocabulary {
                 let Some(fresh) = fresh_context.get(*target) else {
                     continue;
                 };
+                let fresh_count = fresh_counts.get(*target).copied().unwrap_or_default();
                 for token in &available {
                     let Some(context) = live_context.get(*token) else {
                         continue;
                     };
-                    candidates.push((similarity(fresh, context), *target, *token));
+                    let count = live_counts.get(*token).copied().unwrap_or_default();
+                    let score = similarity(fresh, context);
+                    let score = if count == fresh_count {
+                        score
+                    } else {
+                        score * 0.5
+                    };
+                    candidates.push((score, *target, *token));
                 }
             }
             candidates.sort_by(
