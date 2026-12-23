@@ -141,6 +141,99 @@ struct TokenRun {
     length: usize,
 }
 
+struct TokenBlock<'features> {
+    start: usize,
+    length: usize,
+    before: Option<&'features str>,
+    after: Option<&'features str>,
+}
+
+fn token_blocks(features: &[String]) -> Vec<TokenBlock<'_>> {
+    let mut blocks = Vec::new();
+    let mut start = 0;
+    while start < features.len() {
+        if !is_hex_name(&features[start]) {
+            start += 1;
+            continue;
+        }
+        let mut end = start + 1;
+        while end < features.len() && is_hex_name(&features[end]) {
+            end += 1;
+        }
+        let before = features[..start]
+            .iter()
+            .rev()
+            .find(|text| !text.is_empty() && !is_hex_name(text))
+            .map(String::as_str);
+        let after = features[end..]
+            .iter()
+            .find(|text| !text.is_empty() && !is_hex_name(text))
+            .map(String::as_str);
+        blocks.push(TokenBlock {
+            start,
+            length: end - start,
+            before,
+            after,
+        });
+        start = end;
+    }
+    blocks
+}
+
+/// Pairs token blocks of equal length when at least one literal beside the block matches.
+/// Adjacent literals survive program reordering better than a bag of surrounding strings.
+fn anchored_tokens<'a>(
+    fresh_features: &'a [String],
+    live_features: &'a [String],
+    targets: &HashSet<&str>,
+    available: &HashSet<&str>,
+) -> HashMap<&'a str, &'a str> {
+    let fresh_blocks = token_blocks(fresh_features);
+    let live_blocks = token_blocks(live_features);
+    let mut anchored = Vec::new();
+    for (fresh_index, fresh_block) in fresh_blocks.iter().enumerate() {
+        if !fresh_features[fresh_block.start..fresh_block.start + fresh_block.length]
+            .iter()
+            .any(|token| targets.contains(token.as_str()))
+        {
+            continue;
+        }
+        for (live_index, live_block) in live_blocks.iter().enumerate() {
+            if live_block.length != fresh_block.length {
+                continue;
+            }
+            let before = fresh_block.before.is_some() && fresh_block.before == live_block.before;
+            let after = fresh_block.after.is_some() && fresh_block.after == live_block.after;
+            if before || after {
+                anchored.push((
+                    usize::from(before) + usize::from(after),
+                    fresh_index,
+                    live_index,
+                ));
+            }
+        }
+    }
+    anchored.sort_by(|left, right| right.cmp(left));
+    let mut used_fresh_blocks = HashSet::new();
+    let mut used_live_blocks = HashSet::new();
+    let mut mapped = HashMap::new();
+    for (_, fresh_index, live_index) in anchored {
+        if !used_fresh_blocks.insert(fresh_index) || !used_live_blocks.insert(live_index) {
+            continue;
+        }
+        let fresh_block = &fresh_blocks[fresh_index];
+        let live_block = &live_blocks[live_index];
+        for offset in 0..fresh_block.length {
+            let fresh = fresh_features[fresh_block.start + offset].as_str();
+            let live = live_features[live_block.start + offset].as_str();
+            if available.contains(live) {
+                mapped.insert(fresh, live);
+            }
+        }
+    }
+    mapped
+}
+
 fn token_runs(features: &[String]) -> Vec<TokenRun> {
     let mut runs = Vec::new();
     let mut start = 0;
@@ -309,7 +402,7 @@ impl Vocabulary {
             if targets.is_empty() {
                 continue;
             }
-            let mut mapped: HashMap<&str, &str> = HashMap::new();
+            let mut mapped = anchored_tokens(fresh_features, live_features, &targets, &available);
             let fresh_runs = token_runs(fresh_features);
             let live_runs = token_runs(live_features);
             let mut matched_runs: HashSet<usize> = HashSet::new();
@@ -340,7 +433,7 @@ impl Vocabulary {
                     let fresh = fresh_features[fresh_run.start + offset].as_str();
                     let live = live_features[live_run.start + offset].as_str();
                     if available.contains(live) {
-                        mapped.insert(fresh, live);
+                        mapped.entry(fresh).or_insert(live);
                     }
                 }
             }
@@ -985,5 +1078,69 @@ mod tests {
         vocabulary.rewrite_to_session(0, &mut object);
         assert_eq!(JsValue::Object(object), json!({"Efgh3": 1}));
         assert_eq!(vocabulary.to_session(1, "Uvwx2"), "Wxyz2");
+    }
+}
+
+#[cfg(test)]
+mod anchored_tests {
+    use super::*;
+
+    fn token(digit: char) -> String {
+        format!("_{}", digit.to_string().repeat(24))
+    }
+
+    #[test]
+    fn bridge_pairs_blocks_by_adjacent_literals() {
+        let fresh = vec![
+            "serverTiming".to_owned(),
+            token('a'),
+            "contentDocument".to_owned(),
+            token('b'),
+            "isSecureContext".to_owned(),
+            token('c'),
+            token('d'),
+            token('e'),
+            token('f'),
+            "name".to_owned(),
+        ];
+        let live = vec![
+            "duration".to_owned(),
+            token('1'),
+            "contentDocument".to_owned(),
+            token('2'),
+            "isSecureContext".to_owned(),
+            token('3'),
+            token('4'),
+            token('5'),
+            token('6'),
+            "length".to_owned(),
+            "serverTiming".to_owned(),
+        ];
+        let targets: HashSet<&str> = fresh
+            .iter()
+            .filter(|text| is_hex_name(text))
+            .map(String::as_str)
+            .collect();
+        let available: HashSet<&str> = live
+            .iter()
+            .filter(|text| is_hex_name(text))
+            .map(String::as_str)
+            .collect();
+        let mapped = anchored_tokens(&fresh, &live, &targets, &available);
+        let expected = HashMap::from([
+            (token('a'), token('1')),
+            (token('b'), token('2')),
+            (token('c'), token('3')),
+            (token('d'), token('4')),
+            (token('e'), token('5')),
+            (token('f'), token('6')),
+        ]);
+        assert_eq!(
+            mapped
+                .into_iter()
+                .map(|(fresh, live)| (fresh.to_owned(), live.to_owned()))
+                .collect::<HashMap<_, _>>(),
+            expected
+        );
     }
 }
