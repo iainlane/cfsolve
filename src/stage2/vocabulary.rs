@@ -231,19 +231,28 @@ impl Vocabulary {
             return;
         }
         finish_contexts(&mut live);
-        let mut fresh_to_live: HashMap<&str, &str> = HashMap::new();
+        let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
         for (target, fresh) in &BRIDGE.targets {
-            let best = live
-                .iter()
-                .map(|(token, context)| (similarity(fresh, context), token))
-                .max_by(|(left, left_token), (right, right_token)| {
-                    left.total_cmp(right)
-                        .then_with(|| right_token.cmp(left_token))
-                });
-            if let Some((score, token)) = best
-                && score > 0.04
-            {
-                fresh_to_live.insert(target.as_str(), token.as_str());
+            for (token, context) in &live {
+                candidates.push((similarity(fresh, context), target.as_str(), token.as_str()));
+            }
+        }
+        candidates.sort_by(
+            |(left_score, left_target, left_token), (right_score, right_target, right_token)| {
+                right_score
+                    .total_cmp(left_score)
+                    .then_with(|| left_target.cmp(right_target))
+                    .then_with(|| left_token.cmp(right_token))
+            },
+        );
+        let mut fresh_to_live: HashMap<&str, &str> = HashMap::new();
+        let mut used_live: HashSet<&str> = HashSet::new();
+        for (score, target, token) in candidates {
+            if score <= 0.02 || fresh_to_live.contains_key(target) {
+                continue;
+            }
+            if used_live.insert(token) {
+                fresh_to_live.insert(target, token);
             }
         }
         for (index, features) in session.iter().enumerate() {
@@ -264,7 +273,9 @@ impl Vocabulary {
                     && !self.global.to_session.contains_key(old)
                     && *live != old
                 {
-                    self.probes[index].pair((*live).to_owned(), old.clone());
+                    self.probes[index]
+                        .to_session
+                        .insert(old.clone(), (*live).to_owned());
                 }
             }
         }
