@@ -141,6 +141,13 @@ struct TokenRun {
     length: usize,
 }
 
+fn feature_counts(features: &[String]) -> HashMap<&str, usize> {
+    features.iter().fold(HashMap::new(), |mut counts, text| {
+        *counts.entry(text.as_str()).or_default() += 1;
+        counts
+    })
+}
+
 struct TokenBlock<'features> {
     start: usize,
     length: usize,
@@ -190,6 +197,10 @@ fn anchored_tokens<'a>(
 ) -> HashMap<&'a str, &'a str> {
     let fresh_blocks = token_blocks(fresh_features);
     let live_blocks = token_blocks(live_features);
+    let fresh_counts = feature_counts(fresh_features);
+    let live_counts = feature_counts(live_features);
+    let fresh_contexts = contexts(fresh_features);
+    let live_contexts = contexts(live_features);
     let mut anchored = Vec::new();
     for (fresh_index, fresh_block) in fresh_blocks.iter().enumerate() {
         if !fresh_features[fresh_block.start..fresh_block.start + fresh_block.length]
@@ -198,6 +209,10 @@ fn anchored_tokens<'a>(
         {
             continue;
         }
+        let fresh_token = fresh_features[fresh_block.start].as_str();
+        let Some(fresh_context) = fresh_contexts.get(fresh_token) else {
+            continue;
+        };
         for (live_index, live_block) in live_blocks.iter().enumerate() {
             if live_block.length != fresh_block.length {
                 continue;
@@ -205,19 +220,38 @@ fn anchored_tokens<'a>(
             let before = fresh_block.before.is_some() && fresh_block.before == live_block.before;
             let after = fresh_block.after.is_some() && fresh_block.after == live_block.after;
             if before || after {
+                let counts_match = (0..fresh_block.length).all(|offset| {
+                    let fresh = fresh_features[fresh_block.start + offset].as_str();
+                    let live = live_features[live_block.start + offset].as_str();
+                    fresh_counts.get(fresh) == live_counts.get(live)
+                });
+                let live_token = live_features[live_block.start].as_str();
+                let score = live_contexts
+                    .get(live_token)
+                    .map_or(0.0, |context| similarity(fresh_context, context));
                 anchored.push((
                     usize::from(before) + usize::from(after),
+                    usize::from(counts_match),
+                    score,
                     fresh_index,
                     live_index,
                 ));
             }
         }
     }
-    anchored.sort_by(|left, right| right.cmp(left));
+    anchored.sort_by(|left, right| {
+        right
+            .0
+            .cmp(&left.0)
+            .then_with(|| right.1.cmp(&left.1))
+            .then_with(|| right.2.total_cmp(&left.2))
+            .then_with(|| right.3.cmp(&left.3))
+            .then_with(|| right.4.cmp(&left.4))
+    });
     let mut used_fresh_blocks = HashSet::new();
     let mut used_live_blocks = HashSet::new();
     let mut mapped = HashMap::new();
-    for (_, fresh_index, live_index) in anchored {
+    for (_, _, _, fresh_index, live_index) in anchored {
         if !used_fresh_blocks.insert(fresh_index) || !used_live_blocks.insert(live_index) {
             continue;
         }
@@ -437,20 +471,8 @@ impl Vocabulary {
                     }
                 }
             }
-            let fresh_counts: HashMap<&str, usize> =
-                fresh_features
-                    .iter()
-                    .fold(HashMap::new(), |mut counts, text| {
-                        *counts.entry(text.as_str()).or_default() += 1;
-                        counts
-                    });
-            let live_counts: HashMap<&str, usize> =
-                live_features
-                    .iter()
-                    .fold(HashMap::new(), |mut counts, text| {
-                        *counts.entry(text.as_str()).or_default() += 1;
-                        counts
-                    });
+            let fresh_counts = feature_counts(fresh_features);
+            let live_counts = feature_counts(live_features);
             let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
             for target in &targets {
                 if mapped.contains_key(*target) {
@@ -500,16 +522,28 @@ impl Vocabulary {
                     continue;
                 }
                 let names = &mut self.probes[index];
-                if old_to_fresh
-                    .values()
-                    .filter(|target| *target == fresh)
-                    .count()
-                    == 1
-                {
+                let olds: Vec<&String> = old_to_fresh
+                    .iter()
+                    .filter(|(_, target)| *target == fresh)
+                    .map(|(old, _)| old)
+                    .collect();
+                if olds.len() == 1 {
                     names.pair((*live).to_owned(), old.clone());
-                } else {
-                    names.to_session.insert(old.clone(), (*live).to_owned());
-                    names.to_reference.retain(|_, reference| reference != old);
+                    continue;
+                }
+                for old in &olds {
+                    names.to_session.insert((*old).clone(), (*live).to_owned());
+                }
+                names.to_reference.retain(|_, reference| {
+                    !olds.iter().any(|old| old.as_str() == reference.as_str())
+                });
+                if let Some(reference) = olds
+                    .iter()
+                    .find(|old| REFERENCE.probes[partner - 1].contains(*old))
+                {
+                    names
+                        .to_reference
+                        .insert((*live).to_owned(), (*reference).clone());
                 }
             }
         }
@@ -1173,5 +1207,35 @@ mod anchored_tests {
                 .collect::<HashMap<_, _>>(),
             expected
         );
+    }
+    #[test]
+    fn bridge_breaks_anchored_ties_with_shared_context() {
+        let fresh = vec![
+            "number".to_owned(),
+            token('a'),
+            "TypeError".to_owned(),
+            "isFinite".to_owned(),
+        ];
+        let live = vec![
+            "createElement".to_owned(),
+            token('1'),
+            "function".to_owned(),
+            "number".to_owned(),
+            token('2'),
+            "length".to_owned(),
+            "toString".to_owned(),
+            token('3'),
+            "TypeError".to_owned(),
+            "isFinite".to_owned(),
+        ];
+        let targets: HashSet<&str> = fresh[1..2].iter().map(String::as_str).collect();
+        let available: HashSet<&str> = live
+            .iter()
+            .filter(|text| is_hex_name(text))
+            .map(String::as_str)
+            .collect();
+        let mapped = anchored_tokens(&fresh, &live, &targets, &available);
+        let expected = token('3');
+        assert_eq!(mapped.get(token('a').as_str()), Some(&expected.as_str()));
     }
 }
