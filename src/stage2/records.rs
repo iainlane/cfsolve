@@ -691,6 +691,7 @@ fn probe_value(
                 crate::stage2::reference::IMAGE_WIDTH,
                 crate::stage2::reference::IMAGE_HEIGHT,
                 crate::stage2::reference::IMAGE_TIMESTAMP,
+                crate::stage2::probes::image::SERVER_TIMING_FIELD,
             ]
             .into_iter()
             .find(|field| *field == *name || vocabulary.to_session(position, field) == *name);
@@ -698,6 +699,9 @@ fn probe_value(
                 Some(crate::stage2::reference::IMAGE_WIDTH) if keys.contains(&0) => Some(0),
                 Some(crate::stage2::reference::IMAGE_HEIGHT) if keys.contains(&1) => Some(1),
                 Some(crate::stage2::reference::IMAGE_TIMESTAMP) if keys.contains(&2) => Some(2),
+                Some(crate::stage2::probes::image::SERVER_TIMING_FIELD) if keys.contains(&3) => {
+                    Some(3)
+                }
                 _ => None,
             };
             if let Some(slot) = slot {

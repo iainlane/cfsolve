@@ -10,6 +10,9 @@ use crate::listing;
 use crate::stage2::analysis::recognize::ProbeView;
 use crate::stage2::reference;
 
+/// Internal field carrying the image response's Server-Timing descriptions to the schema slot.
+pub(crate) const SERVER_TIMING_FIELD: &str = "image_server_timing";
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Fields {
     pub timestamp_value: String,
@@ -24,6 +27,8 @@ pub struct Measurement {
     pub dimensions: Option<Dimensions>,
     pub effective_type: String,
     pub online: bool,
+    /// `Server-Timing` metric descriptions from the image response.
+    pub server_timing: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,11 +41,17 @@ impl Measurement {
     /// Interprets an image response, reading `body` on success. Reports a load failure if the
     /// body has no recognizable dimensions.
     #[must_use]
-    pub fn loaded(body: Option<&[u8]>, effective_type: &str, online: bool) -> Self {
+    pub fn loaded(
+        body: Option<&[u8]>,
+        effective_type: &str,
+        online: bool,
+        server_timing: Vec<String>,
+    ) -> Self {
         Self {
             dimensions: body.and_then(image_size),
             effective_type: effective_type.to_owned(),
             online,
+            server_timing,
         }
     }
 }
@@ -111,6 +122,7 @@ impl Fields {
                 reference::IMAGE_NATURAL_WIDTH,
                 json!(input.dimensions.map_or(0, |dimensions| dimensions.width)),
             ),
+            (SERVER_TIMING_FIELD, json!(input.server_timing)),
         ];
         JsObject::from_iter(fields.map(|(field, value)| (field.to_owned(), value)))
     }

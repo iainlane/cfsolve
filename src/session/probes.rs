@@ -471,6 +471,7 @@ async fn request(
             let response = http::fetch_image(client, iframe, &url).await?;
             let waiting_ms = timer.elapsed_ms();
             let ok = response.status().is_success();
+            let server_timing = http::server_timing_descriptions(response.headers());
             let (body, network) = http::read_encoded(response)
                 .await
                 .context("reading a challenge image")?;
@@ -479,6 +480,7 @@ async fn request(
                 ok.then_some(&body[..]),
                 &profile.image.effective_type,
                 profile.image.online,
+                server_timing,
             ));
         }
         _ => {}
