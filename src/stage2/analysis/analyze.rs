@@ -18,7 +18,7 @@ use crate::stage2::reference::ISOLATION_FAILURE_FIELDS;
 use crate::stage2::registry::{AUDIT_PROBE, Kind, Operation};
 use crate::stage2::trace::Trace;
 use crate::stage2::vocabulary::{self, Vocabulary};
-use crate::vm::{Failure, Position};
+use crate::vm::{Constant, Effect, Failure, Position, Term};
 
 /// A recovered probe plan with supporting analysis evidence.
 pub struct Analysis {
@@ -281,18 +281,74 @@ fn environment_literal(index: &Index, features: &[String]) -> Option<String> {
     let owners: Vec<u32> = security.intersection(&gamepads).copied().collect();
     let owner = candidates::exactly_one(owners, "environment probe function").ok()?;
     let known: BTreeSet<&str> = features.iter().map(String::as_str).collect();
-    let mut literals = BTreeSet::new();
-    for (_, effect) in index.effects_in(index.function_at(owner)) {
-        effect.visit_terms(&mut |term| {
-            if let Some(text) = term.string()
+    let range = index.function_at(owner);
+    let mut assignments = Vec::new();
+    for (&pc, instruction) in index.listing().instructions.range(range.clone()) {
+        for effect in instruction.effects() {
+            if let Effect::Set(register, Term::Const(Constant::String(text))) = effect
                 && vocabulary::is_hex_name(text)
-                && !known.contains(text)
             {
-                literals.insert(text.to_owned());
+                assignments.push((pc, *register, text.clone()));
             }
-        });
+        }
     }
-    candidates::exactly_one(literals, "environment probe hidden literal").ok()
+    let hidden = candidates::exactly_one(
+        assignments
+            .iter()
+            .map(|(_, _, text)| text)
+            .filter(|text| !known.contains(text.as_str())),
+        "environment probe hidden literal",
+    )
+    .ok()?
+    .clone();
+
+    // The security error branch stores one token; the ordinary branch stores its partner in
+    // the same slot. The Safari profile takes the ordinary branch.
+    let &(hidden_pc, hidden_register, _) =
+        assignments.iter().find(|(_, _, text)| text == &hidden)?;
+    let store = environment_store(index, hidden_pc, hidden_register)?;
+    let mut partners = BTreeSet::new();
+    for (pc, register, text) in assignments {
+        if text != hidden
+            && known.contains(text.as_str())
+            && environment_store(index, pc, register) == Some(store)
+        {
+            partners.insert(text);
+        }
+    }
+    candidates::exactly_one(partners, "ordinary gamepads token").ok()
+}
+
+/// Follows a single continuation path from a token assignment to the store that uses its
+/// register as the value, returning that store's program counter.
+fn environment_store(index: &Index, mut pc: u32, register: u8) -> Option<u32> {
+    let mut seen = BTreeSet::new();
+    for step in 0..8 {
+        if !seen.insert(pc) {
+            return None;
+        }
+        let instruction = index.listing().instructions.get(&pc)?;
+        if step > 0 {
+            for effect in instruction.effects() {
+                if let Effect::SetProperty { value, .. } = effect
+                    && matches!(value.as_ref(), Term::Reg(target) if *target == register)
+                {
+                    return Some(pc);
+                }
+                if let Effect::Set(target, _) = effect
+                    && *target == register
+                {
+                    return None;
+                }
+            }
+        }
+        let exits: BTreeSet<u32> = instruction.exits().collect();
+        if exits.len() != 1 {
+            return None;
+        }
+        pc = *exits.iter().next()?;
+    }
+    None
 }
 
 /// The early audit runs in the worker-navigator continuation if that probe has finished.
@@ -315,7 +371,7 @@ mod tests {
     use super::*;
     use crate::vm::{Constant, Effect, Exit, Instruction, Listing, Path, Position, Term};
 
-    fn literal(pc: u32, text: &str, register: u8) -> (u32, Instruction) {
+    fn branch(pc: u32, text: &str, register: u8, next: u32) -> (u32, Instruction) {
         (
             pc,
             Instruction {
@@ -328,23 +384,40 @@ mod tests {
                         register,
                         Term::Const(Constant::String(text.to_owned())),
                     )],
-                    exit: Exit::Next { pc: pc + 1, key: 0 },
+                    exit: Exit::Next { pc: next, key: 0 },
                 }],
             },
         )
     }
 
     #[test]
-    fn environment_hidden_literal_is_the_token_absent_from_features() {
+    fn environment_uses_the_ordinary_gamepads_token() {
         let mut instructions = BTreeMap::new();
         for (pc, instruction) in [
-            literal(100, "SecurityError", 1),
-            literal(101, "getGamepads", 2),
-            literal(102, "_aaaaaaaaaaaaaaaaaaaaaaaa", 3),
-            literal(103, "_bbbbbbbbbbbbbbbbbbbbbbbb", 4),
+            branch(100, "SecurityError", 1, 101),
+            branch(101, "getGamepads", 2, 102),
+            branch(102, "_aaaaaaaaaaaaaaaaaaaaaaaa", 3, 104),
+            branch(110, "_bbbbbbbbbbbbbbbbbbbbbbbb", 3, 104),
         ] {
             instructions.insert(pc, instruction);
         }
+        instructions.insert(
+            104,
+            Instruction {
+                pc: 104,
+                key: 0,
+                opcode: 0,
+                paths: vec![Path {
+                    conditions: Vec::new(),
+                    effects: vec![Effect::SetProperty {
+                        object: Box::new(Term::Reg(1)),
+                        key: Box::new(Term::Reg(2)),
+                        value: Box::new(Term::Reg(3)),
+                    }],
+                    exit: Exit::Return,
+                }],
+            },
+        );
         let listing = Listing {
             instructions,
             functions: vec![Position::new(100, 0)],
@@ -354,7 +427,7 @@ mod tests {
         let features = vec!["_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned()];
         assert_eq!(
             environment_literal(&index, &features),
-            Some("_aaaaaaaaaaaaaaaaaaaaaaaa".to_owned())
+            Some("_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned())
         );
     }
 }
