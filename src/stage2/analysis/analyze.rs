@@ -1,6 +1,6 @@
 //! Runs the analysis pipeline described by [`super`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -137,7 +137,7 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
     }
     // Builds with hex names decode program-wide names, such as the record envelope's, in every
     // probe instead of loading them once in the header. Recognizers treat them as header names.
-    let hex_names = wrapper.iter().filter(|text| vocabulary::is_hex_name(text));
+    let hex_names = wrapper.iter().filter(|text| vocabulary::is_hex_name(&text));
     let header: BTreeSet<String> = index.header().values().chain(hex_names).cloned().collect();
     let session_features: Vec<&[String]> = discovery
         .probes
@@ -177,25 +177,28 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
         let mut replay_literals = JsObject::new();
         // The last history result write is its exception branch. The eval callback reports the
         // same failure marker. Both are program literals.
-        if reference.and_then(Kind::from_reference) == Some(Kind::Isolation)
-            && let Some(marker) = index
-                .stores()
-                .iter()
-                .rev()
-                .filter(|store| {
-                    vocabulary.to_reference(position, &store.key) == ISOLATION_FAILURE_FIELDS[1]
-                })
-                .find_map(|store| {
-                    index
-                        .text(store.pc, &store.value)
-                        .filter(|text| vocabulary::is_hex_name(text))
-                })
-        {
-            for name in ISOLATION_FAILURE_FIELDS {
-                replay_literals.insert(
-                    vocabulary.to_session(position, name).to_owned(),
-                    JsValue::String(marker.clone()),
-                );
+        if reference.and_then(Kind::from_reference) == Some(Kind::Isolation) {
+            let marker = isolation_literal(&index, &raw.features).or_else(|| {
+                index
+                    .stores()
+                    .iter()
+                    .rev()
+                    .filter(|store| {
+                        vocabulary.to_reference(position, &store.key) == ISOLATION_FAILURE_FIELDS[1]
+                    })
+                    .find_map(|store| {
+                        index
+                            .text(store.pc, &store.value)
+                            .filter(|text| vocabulary::is_hex_name(&text))
+                    })
+            });
+            if let Some(marker) = marker {
+                for name in ISOLATION_FAILURE_FIELDS {
+                    replay_literals.insert(
+                        vocabulary.to_session(position, name).to_owned(),
+                        JsValue::String(marker.clone()),
+                    );
+                }
             }
         }
         let mut slot_literals = JsObject::new();
@@ -252,6 +255,46 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
     })
 }
 
+/// Recovers the isolation probe's failure marker from its collection function. The marker is
+/// a literal in that function, but not a discovered feature because it sits on a hidden branch.
+fn isolation_literal(index: &Index, features: &[String]) -> Option<String> {
+    let known: BTreeSet<&str> = features.iter().map(String::as_str).collect();
+    let mut owners_by_text: BTreeMap<&str, BTreeSet<u32>> = BTreeMap::new();
+    for (&pc, text) in index.strings() {
+        if known.contains(text)
+            && let Some(owner) = index.entry_at_or_before(pc)
+        {
+            owners_by_text.entry(text).or_default().insert(owner);
+        }
+    }
+    let mut scores: BTreeMap<u32, usize> = BTreeMap::new();
+    for owners in owners_by_text.values() {
+        if owners.len() == 1
+            && let Some(&owner) = owners.iter().next()
+        {
+            *scores.entry(owner).or_default() += 1;
+        }
+    }
+    let max = scores.values().copied().max()?;
+    let owners: Vec<u32> = scores
+        .into_iter()
+        .filter_map(|(owner, score)| (score == max).then_some(owner))
+        .collect();
+    let owner = crate::candidates::exactly_one(owners, "isolation probe function").ok()?;
+    let mut literals = BTreeSet::new();
+    for (_, effect) in index.effects_in(index.function_at(owner)) {
+        effect.visit_terms(&mut |term| {
+            if let Some(text) = term.string()
+                && vocabulary::is_hex_name(text)
+                && !known.contains(text)
+            {
+                literals.insert(text.to_owned());
+            }
+        });
+    }
+    crate::candidates::exactly_one(literals, "isolation failure marker").ok()
+}
+
 /// Recovers the environment probe's hidden gamepads token. The token is loaded only on the
 /// SecurityError branch, which normal feature discovery does not walk.
 fn environment_literal(index: &Index, features: &[String]) -> Option<String> {
@@ -286,7 +329,7 @@ fn environment_literal(index: &Index, features: &[String]) -> Option<String> {
     for (&pc, instruction) in index.listing().instructions.range(range.clone()) {
         for effect in instruction.effects() {
             if let Effect::Set(register, Term::Const(Constant::String(text))) = effect
-                && vocabulary::is_hex_name(text)
+                && vocabulary::is_hex_name(&text)
             {
                 assignments.push((pc, *register, text.clone()));
             }
@@ -428,6 +471,27 @@ mod tests {
         assert_eq!(
             environment_literal(&index, &features),
             Some("_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned())
+        );
+    }
+    #[test]
+    fn isolation_marker_uses_the_function_with_its_unique_features() {
+        let mut instructions = BTreeMap::new();
+        for (pc, instruction) in [
+            branch(100, "data:,0", 1, 101),
+            branch(101, "_aaaaaaaaaaaaaaaaaaaaaaaa", 2, 102),
+        ] {
+            instructions.insert(pc, instruction);
+        }
+        let listing = Listing {
+            instructions,
+            functions: vec![Position::new(100, 0)],
+            ..Listing::default()
+        };
+        let index = Index::new(&listing);
+        let features = vec!["data:,0".to_owned()];
+        assert_eq!(
+            isolation_literal(&index, &features),
+            Some("_aaaaaaaaaaaaaaaaaaaaaaaa".to_owned())
         );
     }
 }
