@@ -312,7 +312,13 @@ impl ProbePlan {
                 .filter(|(name, value)| !envelope.contains(&name.as_str()) && !value.is_undefined())
                 .map(|(name, value)| (name.as_str(), value))
                 .collect();
-            let value = probe_value(schema, &fields, probe.operation.as_ref())?;
+            let value = probe_value(
+                schema,
+                &fields,
+                probe.operation.as_ref(),
+                self.vocabulary(),
+                probe.position(),
+            )?;
             let value = rename_nested(value, self.vocabulary(), probe.position());
             let value = align_to_schema(&schema.schema, value);
             out.extend(
@@ -607,6 +613,8 @@ fn probe_value(
     schema: &crate::challenge::binary::SecondSchema,
     fields: &[(&str, &JsValue)],
     operation: Option<&crate::stage2::registry::Operation>,
+    vocabulary: &Vocabulary,
+    position: usize,
 ) -> Result<JsValue> {
     let slots = schema_slots(&schema.schema)?;
     if let Some(crate::stage2::registry::Operation::ParentInfo { fields: parent }) = operation {
@@ -656,7 +664,9 @@ fn probe_value(
         ];
         let mut object = JsObject::new();
         for (name, value) in fields {
-            if let Some((_, slot)) = mapping.iter().find(|(field, _)| *field == *name) {
+            if let Some((_, slot)) = mapping.iter().find(|(field, _)| {
+                *field == *name || vocabulary.to_session(position, field) == *name
+            }) {
                 object.insert(slot.to_string(), (*value).clone());
             }
         }
@@ -671,10 +681,17 @@ fn probe_value(
     ) {
         let mut object = JsObject::new();
         for (name, value) in fields {
-            let slot = match *name {
-                crate::stage2::reference::IMAGE_WIDTH if keys.contains(&0) => Some(0),
-                crate::stage2::reference::IMAGE_HEIGHT if keys.contains(&1) => Some(1),
-                crate::stage2::reference::IMAGE_TIMESTAMP if keys.contains(&2) => Some(2),
+            let reference_name = [
+                crate::stage2::reference::IMAGE_WIDTH,
+                crate::stage2::reference::IMAGE_HEIGHT,
+                crate::stage2::reference::IMAGE_TIMESTAMP,
+            ]
+            .into_iter()
+            .find(|field| *field == *name || vocabulary.to_session(position, field) == *name);
+            let slot = match reference_name {
+                Some(crate::stage2::reference::IMAGE_WIDTH) if keys.contains(&0) => Some(0),
+                Some(crate::stage2::reference::IMAGE_HEIGHT) if keys.contains(&1) => Some(1),
+                Some(crate::stage2::reference::IMAGE_TIMESTAMP) if keys.contains(&2) => Some(2),
                 _ => None,
             };
             if let Some(slot) = slot {
