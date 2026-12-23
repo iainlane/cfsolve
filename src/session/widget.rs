@@ -226,7 +226,9 @@ async fn start_widget<'caller>(
         request: &program.request,
         encoder: &encoder,
     };
-    let returned = channel.post(body, Stage::Initial).await?;
+    let returned = channel
+        .post(body, Stage::Initial, encoder.content_type())
+        .await?;
     let analysis = analyze_probes(sink, &fetched.source, &returned.program)?;
     Ok(WidgetSession {
         client,

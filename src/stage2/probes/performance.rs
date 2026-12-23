@@ -432,7 +432,7 @@ pub(crate) fn recognize(probe: &ProbeView<'_>) -> Option<Fields> {
 fn block_row(listing: &Listing, rows: &BTreeMap<u32, Row>, target: u32) -> Option<u32> {
     let mut level = vec![target];
     let mut visited = BTreeSet::new();
-    for _ in 0..8 {
+    loop {
         let mut found = BTreeSet::new();
         for &pc in &level {
             if rows.contains_key(&pc) {
@@ -466,7 +466,6 @@ fn block_row(listing: &Listing, rows: &BTreeMap<u32, Row>, target: u32) -> Optio
             return None;
         }
     }
-    None
 }
 
 /// Follows a register holding an equality with an entry type to the branch that uses it.

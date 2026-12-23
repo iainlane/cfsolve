@@ -9,6 +9,7 @@ use super::payload::{Document, Layout, State};
 use super::reference::ERROR_MESSAGE_LENGTH_RESULT;
 use super::registry::{Kind, Operation};
 use super::vocabulary::Vocabulary;
+use crate::engine::Engine;
 use crate::js::{self, JsObject, JsValue, Options, Payload, json};
 
 /// Initial status set by the record wrapper before collection.
@@ -292,6 +293,7 @@ impl ProbePlan {
         trace_id: &str,
         session_id: &str,
         prefix: [u8; 8],
+        engine: Engine,
     ) -> Result<Option<Vec<u8>>> {
         use crate::challenge::binary::serialize_schema;
         let Some(serializer) = &self.serializer else {
@@ -323,6 +325,7 @@ impl ProbePlan {
                 self.vocabulary(),
                 probe.position(),
                 &probe.slot_literals,
+                engine,
             )?;
             let value = rename_nested(value, self.vocabulary(), probe.position());
             let value = align_to_schema(&schema.schema, value);
@@ -334,6 +337,7 @@ impl ProbePlan {
         let main_value = main_value(
             &initial.main,
             &initial.fields,
+            &initial.alternates,
             payload,
             first_payload,
             shadow_root,
@@ -593,7 +597,7 @@ fn replay_slots(reference: usize) -> Option<&'static [usize]> {
         13 => &[3, 2],
         14 => &[0, 7, 8, 6, 1, 2, 3, 4, 5, 14, 15],
         15 => &[1, 2, 4, 3],
-        16 => &[2, 0, 1, 3, 4],
+        16 => &[0, 1, 2, 3, 4],
         17 => &[0],
         19 => &[0],
         20 => &[4, 0, 1, 2, 3],
@@ -621,6 +625,7 @@ fn probe_value(
     vocabulary: &Vocabulary,
     position: usize,
     slot_literals: &JsObject,
+    engine: Engine,
 ) -> Result<JsValue> {
     let slots = schema_slots(&schema.schema)?;
     if let Some(crate::stage2::registry::Operation::ParentInfo { fields: parent }) = operation {
@@ -676,7 +681,11 @@ fn probe_value(
                 object.insert(slot.to_string(), (*value).clone());
             }
         }
-        if keys.contains(&7) && keys.contains(&11) && keys.contains(&16) {
+        if engine == Engine::Chromium
+            && keys.contains(&7)
+            && keys.contains(&11)
+            && keys.contains(&16)
+        {
             object.entry("16".into()).or_insert_with(|| json!(true));
         }
         return Ok(JsValue::Object(object));
@@ -767,7 +776,11 @@ fn probe_value(
         }
         for (slot, value) in slot_literals {
             if slot.parse::<u64>().is_ok_and(|key| keys.contains(&key)) {
-                object.insert(slot.clone(), value.clone());
+                if *reference == 35 && slot == "2" && engine == Engine::WebKit {
+                    object.insert(slot.clone(), JsValue::Array(Vec::new()));
+                } else {
+                    object.insert(slot.clone(), value.clone());
+                }
             }
         }
         return Ok(JsValue::Object(object));
@@ -1033,6 +1046,7 @@ fn decode_packed_json(value: &JsValue) -> Option<JsValue> {
 fn main_value(
     schema: &serde_json::Value,
     fields: &[String],
+    alternates: &[Vec<Option<String>>],
     payload: &Payload,
     first_payload: &Payload,
     shadow_root: &str,
@@ -1044,27 +1058,45 @@ fn main_value(
     let by_key: std::collections::HashMap<u64, &serde_json::Value> =
         slots.iter().map(|(key, node)| (*key, *node)).collect();
     let mut object = JsObject::new();
-    for (index, name) in fields.iter().enumerate().take(58) {
+    for index in 0..fields.len().min(58) {
         let Some(node) = by_key.get(&(index as u64)) else {
             continue;
         };
-        let payload_value = payload.get(name).and_then(|value| {
-            if !value.is_undefined() && node_compat(node, value).is_some() {
-                return Some(value.clone());
+        let mut names: Vec<&str> = Vec::new();
+        if let Some(name) = fields.get(index) {
+            names.push(name.as_str());
+        }
+        for table in alternates {
+            if let Some(Some(name)) = table.get(index) {
+                if !names.contains(&name.as_str()) {
+                    names.push(name.as_str());
+                }
             }
-            decode_packed_json(value).filter(|decoded| node_compat(node, decoded).is_some())
-        });
-        let from_payload = payload_value.as_ref();
-        let from_first = first_payload
-            .get(name)
-            .filter(|value| !value.is_undefined() && node_compat(node, value).is_some());
-        let candidate = if index == 38 {
-            from_first.or(from_payload)
-        } else if index == 1 {
-            from_payload.or(from_first)
-        } else {
-            from_payload
-        };
+        }
+        let mut candidate = None;
+        for name in names {
+            let payload_value = payload.get(name).and_then(|value| {
+                if !value.is_undefined() && node_compat(node, value).is_some() {
+                    return Some(value.clone());
+                }
+                decode_packed_json(value).filter(|decoded| node_compat(node, decoded).is_some())
+            });
+            let from_payload = payload_value.as_ref();
+            let from_first = first_payload
+                .get(name)
+                .filter(|value| !value.is_undefined() && node_compat(node, value).is_some());
+            candidate = if index == 38 {
+                from_first.or(from_payload)
+            } else if index == 1 {
+                from_payload.or(from_first)
+            } else {
+                from_payload
+            }
+            .cloned();
+            if candidate.is_some() {
+                break;
+            }
+        }
         if index == 55 {
             object.insert(index.to_string(), json!(shadow_root));
         } else if index == 16 {
@@ -1177,13 +1209,49 @@ mod tests {
         assert_eq!(plan.selector_log(&Options::new()), queried);
     }
     #[test]
+    fn main_payload_uses_alternate_field_names_when_the_primary_name_is_missing()
+    -> anyhow::Result<()> {
+        let schema = serde_json::json!([16, [[5, [1]], [6, [7, 65_535]]], 0]);
+        let mut fields: Vec<String> = (0..47).map(|_| "unused".to_owned()).collect();
+        fields[5] = "locale".to_owned();
+        fields[6] = "locale".to_owned();
+        let mut alternate: Vec<Option<String>> = vec![None; 47];
+        alternate[5] = Some("elapsed".to_owned());
+        alternate[6] = Some("footer".to_owned());
+        let payload = Payload::from_iter([
+            ("elapsed".to_owned(), json!(4430)),
+            ("footer".to_owned(), json!("token")),
+        ]);
+        let first = Payload::new();
+        let value = main_value(
+            &schema,
+            &fields,
+            &[alternate],
+            &payload,
+            &first,
+            "",
+            0,
+            "",
+            "",
+        )?;
+        assert_eq!(
+            value.as_object(),
+            Some(&JsObject::from_iter([
+                ("5".to_owned(), json!(4430)),
+                ("6".to_owned(), json!("token")),
+            ]))
+        );
+        Ok(())
+    }
+
+    #[test]
     fn main_payload_keeps_the_recorded_error_message_length() -> anyhow::Result<()> {
         let schema = serde_json::json!([16, [[46, [1]]], 0]);
         let mut fields: Vec<String> = (0..47).map(|_| "unused".to_owned()).collect();
         fields[46] = "error_length".to_owned();
         let payload = Payload::from_iter([("error_length".to_owned(), json!(61))]);
         let first = Payload::new();
-        let value = main_value(&schema, &fields, &payload, &first, "", 0, "", "")?;
+        let value = main_value(&schema, &fields, &[], &payload, &first, "", 0, "", "")?;
         assert_eq!(
             value.as_object().and_then(|object| object.get("46")),
             Some(&json!(61))

@@ -161,6 +161,10 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         let session_id = &merged.session_id;
         let locale = "en-us".to_owned();
         let selector_log = plan.selector_log(&options);
+        let elapsed_ms = schedule
+            .marks
+            .last()
+            .map_or(0, |last| (schedule.send_at - last.end).max(0));
         let bytes = plan.serialize_second(
             initial,
             &plaintext,
@@ -169,10 +173,11 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
             selector_log,
             &locale,
             &profile.document.shadow_root,
-            (schedule.send_at - session.arrived_ms).max(0),
+            elapsed_ms,
             trace_id,
             session_id,
             prefix,
+            session.client.engine(),
         )?;
         bytes.map(|bytes| session.encoder.encode_serialized(&bytes))
     } else {

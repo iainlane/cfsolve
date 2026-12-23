@@ -302,6 +302,8 @@ pub(crate) struct InitialSerialization {
     pub main: JsonValue,
     pub metadata: JsonValue,
     pub fields: Vec<String>,
+    /// Partial field-name tables that can fill slots the primary table overloads.
+    pub alternates: Vec<Vec<Option<String>>>,
 }
 
 use std::collections::HashMap;
@@ -562,34 +564,47 @@ pub(crate) fn read_initial(listing: &Listing) -> Option<InitialSerialization> {
         }
     }
     let containers = scan_containers(listing);
-    let mut candidates = Vec::new();
+    let mut tables: Vec<Vec<Option<String>>> = Vec::new();
     for map in containers.values.values() {
         if map.len() < 40 {
             continue;
         }
         let mut names = Vec::with_capacity(map.len());
+        let mut strings = 0;
         let mut ok = true;
         for index in 0..map.len() {
-            let Some(SimpleValue::Scalar(JsValue::String(name))) = map.get(&index.to_string())
-            else {
-                ok = false;
-                break;
-            };
-            if !is_hex_name(name) {
-                ok = false;
-                break;
+            match map.get(&index.to_string()) {
+                Some(SimpleValue::Scalar(JsValue::String(name))) if is_hex_name(name) => {
+                    names.push(Some(name.clone()));
+                    strings += 1;
+                }
+                Some(SimpleValue::Unknown) => names.push(None),
+                _ => {
+                    ok = false;
+                    break;
+                }
             }
-            names.push(name.clone());
         }
-        if ok {
-            candidates.push(names);
+        if ok && strings >= 40 {
+            tables.push(names);
         }
     }
-    let fields = candidates.into_iter().max_by_key(Vec::len)?;
+    let fields = tables
+        .iter()
+        .filter(|table| table.iter().all(Option::is_some))
+        .max_by_key(|table| table.len())?
+        .iter()
+        .map(|name| name.clone().unwrap_or_default())
+        .collect::<Vec<_>>();
+    let alternates = tables
+        .into_iter()
+        .filter(|table| table.iter().any(Option::is_none))
+        .collect();
     Some(InitialSerialization {
         main: main?,
         metadata: metadata?,
         fields,
+        alternates,
     })
 }
 
@@ -871,7 +886,8 @@ fn encode_dynamic(
                 let Some(pairs) = pairs else {
                     bail!("typed object schema has no fields");
                 };
-                let mut used: Vec<String> = Vec::new();
+                let mut entries: Vec<(String, Option<&JsonValue>)> =
+                    Vec::with_capacity(pairs.len());
                 for pair in pairs {
                     let Some(pair) = pair.as_array() else {
                         bail!("typed object field is not a pair");
@@ -882,6 +898,11 @@ fn encode_dynamic(
                         _ => bail!("typed object field has no name"),
                     };
                     let sub = pair.get(1).filter(|value| !value.is_null());
+                    entries.push((name, sub));
+                }
+                let reserved: Vec<String> = entries.iter().map(|(name, _)| name.clone()).collect();
+                let mut used: Vec<String> = Vec::new();
+                for (name, sub) in entries {
                     if let Some(value) = properties.get(&name).filter(|value| !value.is_undefined())
                     {
                         out.push(1);
@@ -890,7 +911,10 @@ fn encode_dynamic(
                         continue;
                     }
                     let candidate = properties.iter().find(|(key, value)| {
-                        !used.contains(key) && !value.is_undefined() && matches_schema(sub, value)
+                        !used.contains(key)
+                            && !reserved.contains(key)
+                            && !value.is_undefined()
+                            && matches_schema(sub, value)
                     });
                     if let Some((key, value)) = candidate {
                         out.push(1);
@@ -1175,4 +1199,21 @@ pub(crate) fn serialize_schema(
             .with_context(|| format!("binary root slot {key}"))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+    use crate::js::{JsObject, json};
+
+    #[test]
+    fn typed_objects_leave_missing_slots_empty() {
+        let descriptor = serde_json::json!([2, [["first", null], ["last", null]]]);
+        let mut value = JsObject::new();
+        value.insert("last".to_owned(), json!("kept"));
+        let mut out = Vec::new();
+        encode_dynamic(&mut out, Some(&descriptor), &JsValue::Object(value))
+            .expect("serialize object");
+        assert_eq!(out, [10, 0, 1, 5, 4, 0, b'k', b'e', b'p', b't']);
+    }
 }

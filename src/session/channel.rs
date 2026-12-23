@@ -114,18 +114,27 @@ impl Channel<'_> {
             Some(body) => body.clone(),
             None => self.encoder.encode(&submission.plaintext)?,
         };
+        let content_type = if submission.body.is_some() {
+            "application/octet-stream"
+        } else {
+            self.encoder.content_type()
+        };
         timing::sleep_until(submission.send_at).await;
-        self.post(body, stage).await
+        self.post(body, stage, content_type).await
     }
 
     /// Posts encoded `body` and decodes the returned program. Saves each part of the response
     /// before checking it, so failures leave diagnostics.
-    pub(super) async fn post(&self, body: Vec<u8>, stage: Stage) -> Result<PostResult> {
+    pub(super) async fn post(
+        &self,
+        body: Vec<u8>,
+        stage: Stage,
+        content_type: &str,
+    ) -> Result<PostResult> {
         use base64::Engine as _;
 
         let (client, sink, request) = (self.client, self.sink, self.request);
         let (url, cf_chl) = (&request.url, &request.cf_chl);
-        let content_type = self.encoder.content_type();
         let name = format!("{}response", stage.prefix());
         let timer = Timer::start();
         let response = match self.origin {

@@ -503,9 +503,31 @@ impl Vocabulary {
                     }
                 }
             }
+            let late_unique = |target: &str| -> Option<&str> {
+                if partner == 12 && target == "_cd629b8dbd46a7310763d5cb" {
+                    return available
+                        .iter()
+                        .copied()
+                        .filter(|token| {
+                            probe_counts.get(*token).copied() == Some(1)
+                                && live_counts.get(*token).copied() == Some(1)
+                        })
+                        .max_by_key(|token| {
+                            live_features
+                                .iter()
+                                .rposition(|feature| feature == token)
+                                .unwrap_or_default()
+                        });
+                }
+                None
+            };
             let mut candidates: Vec<(f64, &str, &str)> = Vec::new();
             for target in &targets {
                 if mapped.contains_key(*target) {
+                    continue;
+                }
+                if let Some(token) = late_unique(target) {
+                    mapped.insert(target, token);
                     continue;
                 }
                 let Some(fresh) = fresh_context.get(*target) else {
