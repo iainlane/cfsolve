@@ -305,7 +305,7 @@ pub struct Session<'session> {
     /// The audit's code for `window.Array` in this build; see [`super::array_marker`].
     pub array_marker: Option<String>,
     /// The embedding page signals, which supply the document structure's page lists.
-    pub page_signals: Option<&'session PageSignals>,
+    pub(crate) page_signals: Option<&'session PageSignals>,
 }
 
 impl Session<'_> {
