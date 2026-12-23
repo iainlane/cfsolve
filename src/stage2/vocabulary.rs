@@ -10,8 +10,10 @@
 use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::Range;
+use std::sync::LazyLock;
 
 use rustc_hash::FxHashMap;
+use serde::Deserialize;
 
 use super::reference::REFERENCE;
 pub(crate) use crate::challenge::is_hex_name;
@@ -44,6 +46,97 @@ pub struct Candidate {
 struct Names {
     to_reference: HashMap<String, String>,
     to_session: HashMap<String, String>,
+}
+
+struct BridgeData {
+    old_to_fresh: HashMap<usize, HashMap<String, String>>,
+    targets: HashMap<String, Context>,
+}
+
+#[derive(Deserialize)]
+struct RawBridge {
+    old_to_fresh: HashMap<String, HashMap<String, String>>,
+    fresh_probes: HashMap<String, Vec<String>>,
+}
+
+/// Current `g`-build vocabulary captured from a browser session. Stored answers still use
+/// reference names, so each old name maps to a captured name and then to the live session by
+/// matching the surrounding literal strings.
+static BRIDGE: LazyLock<BridgeData> = LazyLock::new(|| {
+    let raw: RawBridge =
+        serde_json::from_str(include_str!("g_bridge.json")).expect("the g-build bridge is valid");
+    let mut probes = HashMap::new();
+    let mut targets: HashSet<String> = HashSet::new();
+    let mut fresh = HashMap::new();
+    for (reference, old_to_fresh) in raw.old_to_fresh {
+        let Ok(reference) = reference.parse::<usize>() else {
+            continue;
+        };
+        targets.extend(old_to_fresh.values().cloned());
+        if let Some(features) = raw.fresh_probes.get(&reference.to_string()) {
+            add_contexts(&mut fresh, features, reference);
+        }
+        probes.insert(reference, old_to_fresh);
+    }
+    fresh.retain(|token, _| targets.contains(token));
+    finish_contexts(&mut fresh);
+    BridgeData {
+        old_to_fresh: probes,
+        targets: fresh,
+    }
+});
+
+#[derive(Default)]
+struct Context {
+    weights: HashMap<String, f64>,
+    norm: f64,
+}
+
+fn add_contexts(result: &mut HashMap<String, Context>, features: &[String], reference: usize) {
+    const WINDOW: usize = 8;
+    for (position, text) in features.iter().enumerate() {
+        if !is_hex_name(text) {
+            continue;
+        }
+        let context = result.entry(text.clone()).or_default();
+        let start = position.saturating_sub(WINDOW);
+        let end = (position + WINDOW).min(features.len().saturating_sub(1));
+        for neighbour in start..=end {
+            if neighbour == position {
+                continue;
+            }
+            let other = &features[neighbour];
+            if other.is_empty() || is_hex_name(other) {
+                continue;
+            }
+            let offset = neighbour as isize - position as isize;
+            let key = format!("{reference}:{offset}:{other}");
+            *context.weights.entry(key).or_default() += 1.0;
+        }
+    }
+}
+
+fn finish_contexts(contexts: &mut HashMap<String, Context>) {
+    for context in contexts.values_mut() {
+        context.norm = context
+            .weights
+            .values()
+            .map(|value| value * value)
+            .sum::<f64>()
+            .sqrt();
+    }
+}
+
+fn similarity(left: &Context, right: &Context) -> f64 {
+    if left.norm == 0.0 || right.norm == 0.0 {
+        return 0.0;
+    }
+    let dot = left
+        .weights
+        .iter()
+        .map(|(text, weight)| weight * right.weights.get(text).unwrap_or(&0.0))
+        .sum::<f64>();
+    dot / (left.norm * right.norm)
 }
 
 type Votes<'text> = HashMap<(&'text str, &'text str), usize>;
@@ -114,11 +207,66 @@ impl Vocabulary {
             }
             probes.push(Names::one_to_one(&votes));
         }
-        Self {
+        let mut vocabulary = Self {
             global: Names::one_to_one(&all),
             probes,
             partners,
             candidates,
+        };
+        vocabulary.apply_bridge(session);
+        vocabulary
+    }
+
+    fn apply_bridge<S: AsRef<[String]>>(&mut self, session: &[S]) {
+        let mut live = HashMap::new();
+        for (index, features) in session.iter().enumerate() {
+            let Some(partner) = self.partners.get(index).copied().flatten() else {
+                continue;
+            };
+            if BRIDGE.old_to_fresh.contains_key(&partner) {
+                add_contexts(&mut live, features.as_ref(), partner);
+            }
+        }
+        if live.is_empty() {
+            return;
+        }
+        finish_contexts(&mut live);
+        let mut fresh_to_live: HashMap<&str, &str> = HashMap::new();
+        for (target, fresh) in &BRIDGE.targets {
+            let best = live
+                .iter()
+                .map(|(token, context)| (similarity(fresh, context), token))
+                .max_by(|(left, left_token), (right, right_token)| {
+                    left.total_cmp(right)
+                        .then_with(|| right_token.cmp(left_token))
+                });
+            if let Some((score, token)) = best
+                && score > 0.04
+            {
+                fresh_to_live.insert(target.as_str(), token.as_str());
+            }
+        }
+        for (index, features) in session.iter().enumerate() {
+            let Some(partner) = self.partners.get(index).copied().flatten() else {
+                continue;
+            };
+            let Some(old_to_fresh) = BRIDGE.old_to_fresh.get(&partner) else {
+                continue;
+            };
+            if features.as_ref().is_empty() {
+                continue;
+            }
+            for (old, fresh) in old_to_fresh {
+                let Some(live) = fresh_to_live.get(fresh.as_str()) else {
+                    continue;
+                };
+                if !self.probes[index].to_session.contains_key(old)
+                    && !self.global.to_session.contains_key(old)
+                    && *live != old
+                {
+                    self.probes[index].pair((*live).to_owned(), old.clone());
+                }
+            }
         }
     }
 
