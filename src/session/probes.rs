@@ -122,6 +122,7 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         controller: plan.controller_trace.as_deref(),
         globals: &globals,
         array_marker: array_marker::recover(&session.fetched.source),
+        page_signals: observed.page_signals.as_ref(),
     };
     let records = records(
         plan,

@@ -29,9 +29,14 @@ pub use super::stylesheets::Stylesheet;
 use super::trace::Trace;
 use super::vocabulary::{self, Vocabulary};
 use super::{analysis, stylesheets};
+use crate::embedding_page::page::PageSignals;
 use crate::http::ResponseMetrics;
 use crate::js::{JsObject, JsValue, Options, Payload, json};
 use crate::script::Source;
+
+/// Reference fields of the document structure probe that report page signals.
+const DOCUMENT_STRUCTURE_ROOT_ATTRIBUTES: &str = "_27c1ccb3e5c3e5aa59ce07b7";
+const DOCUMENT_STRUCTURE_CUSTOM_ELEMENTS: &str = "_cc920fd943095e0a63a6b659";
 
 /// One device's stored answers.
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -299,6 +304,8 @@ pub struct Session<'session> {
     pub globals: &'session Globals,
     /// The audit's code for `window.Array` in this build; see [`super::array_marker`].
     pub array_marker: Option<String>,
+    /// The embedding page signals, which supply the document structure's page lists.
+    pub page_signals: Option<&'session PageSignals>,
 }
 
 impl Session<'_> {
@@ -315,6 +322,15 @@ impl Session<'_> {
         }
         if let Some(referrer) = fields.get_mut(ENVIRONMENT_REFERRER) {
             *referrer = json!(self.referrer);
+        }
+        if matches!(probe.operation, Some(Operation::Replay { reference: 20 }))
+            && let Some(signals) = self.page_signals
+        {
+            patch_document_structure(
+                fields,
+                &signals.root_attributes,
+                &signals.custom_element_tags,
+            );
         }
         if let Some(groups) = fields
             .get_mut(ENVIRONMENT_AUDIT_GROUPS)
@@ -444,6 +460,20 @@ fn refresh_string(text: &mut String, iframe_url: &str, modified: &str) {
         };
         searched = url.start + session_url.len();
         text.replace_range(url, session_url);
+    }
+}
+
+/// Replaces the document structure probe's saved page attribute and custom element lists.
+fn patch_document_structure(
+    fields: &mut JsObject,
+    root_attributes: &[String],
+    custom_elements: &[String],
+) {
+    if let Some(attributes) = fields.get_mut(DOCUMENT_STRUCTURE_ROOT_ATTRIBUTES) {
+        *attributes = json!(root_attributes);
+    }
+    if let Some(elements) = fields.get_mut(DOCUMENT_STRUCTURE_CUSTOM_ELEMENTS) {
+        *elements = json!(custom_elements);
     }
 }
 
@@ -757,5 +787,27 @@ mod tests {
         let reordered = "aSeky4 decodedBodySize encodedBodySize serverTiming";
         assert_eq!(option(reordered).as_deref(), Some("aSeky4"));
         assert_eq!(option("aSeky4 serverTiming"), None);
+    }
+    #[test]
+    fn document_structure_lists_follow_page_signals() {
+        let mut fields: JsObject = js::from_value(json!({
+            "_27c1ccb3e5c3e5aa59ce07b7": ["lang"],
+            "_cc920fd943095e0a63a6b659": ["old-element"],
+            "_7fb1e2a99665b01540dfa26b": []
+        }))
+        .unwrap();
+        patch_document_structure(
+            &mut fields,
+            &["id".into(), "lang".into()],
+            &["new-element".into()],
+        );
+        assert_eq!(
+            json!(fields),
+            json!({
+                "_27c1ccb3e5c3e5aa59ce07b7": ["id", "lang"],
+                "_cc920fd943095e0a63a6b659": ["new-element"],
+                "_7fb1e2a99665b01540dfa26b": []
+            })
+        );
     }
 }
