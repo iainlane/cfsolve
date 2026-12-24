@@ -308,11 +308,15 @@ fn geometry(
             cases,
         )?)?,
     };
-    let frame = |function: String, at: u32| -> Result<Frame> {
+    let frame = |function: String, at: u32, bytes: bool| -> Result<Frame> {
         let prefix = source
             .get(..at as usize)
             .context("invalid source byte offset")?;
-        let (line, column) = engine::line_and_column(prefix, Lines::Script);
+        let (line, column) = if bytes {
+            engine::line_and_byte_column(prefix, Lines::Script)
+        } else {
+            engine::line_and_column(prefix, Lines::Script)
+        };
         Ok(Frame {
             function,
             line,
@@ -325,8 +329,8 @@ fn geometry(
         reflected,
     };
     for Call { name, site } in frames {
-        geometry.frames.push(frame(name.v8, site.v8)?);
-        geometry.jsc_frames.push(frame(name.jsc, site.jsc)?);
+        geometry.frames.push(frame(name.v8, site.v8, false)?);
+        geometry.jsc_frames.push(frame(name.jsc, site.jsc, true)?);
     }
     Ok(geometry)
 }
@@ -670,9 +674,7 @@ impl<'a, 'cases> Machine<'a, 'cases> {
         if let Some(outer) = &self.outer {
             let wrapper = outer
                 .wrappers
-                .iter()
-                .find(|wrapper| !wrapper.helpers.is_empty())
-                .or_else(|| outer.wrappers.first())
+                .last()
                 .context("the VM wrapper calls no listener")?;
             let mut frames = outer.prefix.clone();
             frames.extend(wrapper.frames(Name::anonymous(name.to_owned())));
