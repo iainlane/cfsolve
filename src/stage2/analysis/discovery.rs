@@ -104,26 +104,30 @@ pub(super) fn discover(index: &Index<'_>, pool: &str) -> Result<ProbeDiscovery> 
         }
     }
     let flattened = per_function.into_values().max_by_key(Vec::len);
-    let (group, dispatcher) = match contiguous {
-        Some(group) if group.len() > DISPATCHER_STATES => {
-            let dispatcher = Dispatcher {
-                range: Some(
-                    group[0].saturating_sub(DISPATCHER_BEFORE)
-                        ..=group[group.len() - 1] + DISPATCHER_AFTER,
-                ),
-                compares: BTreeSet::new(),
-            };
-            (group, dispatcher)
-        }
-        _ => {
-            let group = flattened.as_deref().context("no state dispatcher")?;
-            ensure!(group.len() > DISPATCHER_STATES, "no probe dispatcher found");
-            let dispatcher = Dispatcher {
-                range: None,
-                compares: group.iter().copied().collect(),
-            };
-            (group, dispatcher)
-        }
+    let use_contiguous = contiguous.as_ref().is_some_and(|group| {
+        group.len() > DISPATCHER_STATES
+            && flattened
+                .as_ref()
+                .is_none_or(|flat| group.len() >= flat.len())
+    });
+    let (group, dispatcher) = if use_contiguous {
+        let group = contiguous.as_deref().expect("checked as contiguous");
+        let dispatcher = Dispatcher {
+            range: Some(
+                group[0].saturating_sub(DISPATCHER_BEFORE)
+                    ..=group[group.len() - 1] + DISPATCHER_AFTER,
+            ),
+            compares: BTreeSet::new(),
+        };
+        (group, dispatcher)
+    } else {
+        let group = flattened.as_deref().context("no state dispatcher")?;
+        ensure!(group.len() > DISPATCHER_STATES, "no probe dispatcher found");
+        let dispatcher = Dispatcher {
+            range: None,
+            compares: group.iter().copied().collect(),
+        };
+        (group, dispatcher)
     };
     let states: BTreeMap<&str, u32> = listing
         .hidden
