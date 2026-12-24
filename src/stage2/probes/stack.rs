@@ -220,9 +220,6 @@ fn decoded_result_field(features: &[String], header: &BTreeSet<String>) -> Optio
         if let Some(name) = features[index + 1..].iter().find(|name| is_result(name)) {
             return Some(name.clone());
         }
-        if let Some(name) = features[..index].iter().rev().find(|name| is_result(name)) {
-            return Some(name.clone());
-        }
     }
     if let Some(proto) = features.iter().position(|text| text == "__proto__") {
         let nearby = proto
@@ -232,6 +229,14 @@ fn decoded_result_field(features: &[String], header: &BTreeSet<String>) -> Optio
             .filter_map(|index| features.get(index))
             .find(|name| is_result(name));
         if let Some(name) = nearby {
+            return Some(name.clone());
+        }
+    }
+    for anchor in ["window", "stack"] {
+        let Some(index) = features.iter().position(|text| text == anchor) else {
+            continue;
+        };
+        if let Some(name) = features[..index].iter().rev().find(|name| is_result(name)) {
             return Some(name.clone());
         }
     }
