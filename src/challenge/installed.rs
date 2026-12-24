@@ -122,7 +122,7 @@ pub fn read(source: &Source, program: &[u8]) -> Result<Installed> {
             );
         }
     }
-    audit::read(&listing, &mut installed);
+    audit::read(&listing, &function_reachable(&listing), &mut installed);
     Ok(installed)
 }
 
@@ -204,6 +204,48 @@ fn number(frame: &Frame<Held>, term: &Term) -> Option<f64> {
         Known::Literal(value) => value.as_f64(),
         _ => None,
     }
+}
+
+/// Finds instructions reachable inside any of the program's functions, so global assignments in
+/// functions invoked dynamically by the runtime are still audited.
+fn function_reachable(listing: &Listing) -> BTreeSet<u32> {
+    let mut reached = BTreeSet::new();
+    let mut functions: Vec<u32> = listing
+        .functions
+        .iter()
+        .map(|position| position.pc)
+        .collect();
+    let mut entered = HashSet::new();
+    while let Some(function) = functions.pop() {
+        if !entered.insert(function) {
+            continue;
+        }
+        let mut closures: HashMap<u8, u32> = HashMap::new();
+        let unreached = |pc: u32| !reached.contains(&pc);
+        let walked = query::walk(listing, function, unreached, |_, instruction, pending| {
+            for path in &instruction.paths {
+                for effect in &path.effects {
+                    match effect {
+                        Effect::Set(register, Term::Closure { pc, .. }) => {
+                            closures.insert(*register, *pc);
+                        }
+                        _ => {
+                            if let Some((Term::Reg(register), _)) = effect.call()
+                                && let Some(&callee) = closures.get(register)
+                            {
+                                functions.push(callee);
+                            }
+                        }
+                    }
+                }
+                if let Exit::Next { pc, .. } | Exit::Unfollowed { pc, .. } = path.exit {
+                    pending.push(pc);
+                }
+            }
+        });
+        reached.extend(walked);
+    }
+    reached
 }
 
 /// Finds startup instructions reachable from the entry, the returned function called by the

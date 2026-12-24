@@ -1,6 +1,7 @@
 //! Audit-only recovery includes initialization's timer callbacks. It does not change the
 //! options, key material, or globals used by the payload encoder.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use oxc::syntax::operator::BinaryOperator;
@@ -11,9 +12,12 @@ use crate::js::{JsValue, json};
 use crate::listing::fold::{Frame, Known};
 use crate::vm::{Constant, Effect, Listing, Term};
 
-pub(super) fn read(listing: &Listing, installed: &mut Installed) {
+pub(super) fn read(listing: &Listing, initialization: &BTreeSet<u32>, installed: &mut Installed) {
     let mut frame = Frame::<Held>::default();
     for (&pc, instruction) in &listing.instructions {
+        if !initialization.contains(&pc) {
+            continue;
+        }
         for path in &instruction.paths {
             frame.begin();
             frame.follow(
@@ -88,9 +92,16 @@ pub(super) fn read(listing: &Listing, installed: &mut Installed) {
                         Some(Known::Ext(Held::Built(_))) => (None, "N".into()),
                         _ => return,
                     };
-                    installed.audit.insert(name.into(), audit);
-                    if let Some(role) = role {
-                        installed.audit_roles.insert(name.into(), role.into());
+                    let priority = |value: &str| usize::from(!challenge::is_hex_name(value));
+                    let keep = installed
+                        .audit
+                        .get(name)
+                        .is_none_or(|current| priority(current) <= priority(&audit));
+                    if keep {
+                        installed.audit.insert(name.into(), audit);
+                        if let Some(role) = role {
+                            installed.audit_roles.insert(name.into(), role.into());
+                        }
                     }
                 },
             );
