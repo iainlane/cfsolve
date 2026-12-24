@@ -269,6 +269,9 @@ impl<'answers> Replay<'answers> {
             stylesheets::patch(session.iframe_html, measured, excluded?, &mut fields)?;
         }
         session.patch(probe, &mut fields, &self.answers.globals)?;
+        if let Some(partner) = self.vocabulary.partner(position) {
+            vocabulary::permute_replayed(partner, &probe.features, &mut fields);
+        }
         let mut arranged = ArrangedFields::split(fields, &stored.late);
         for fields in [&mut arranged.early, &mut arranged.late] {
             self.vocabulary.rewrite_to_session(position, fields);

@@ -741,6 +741,79 @@ impl Vocabulary {
     }
 }
 
+/// Parses permutation tables stored in probe feature strings, such as `\x031[[...],[...]]`.
+fn permutation_tables(features: &[String]) -> Vec<Vec<usize>> {
+    let mut tables = Vec::new();
+    for feature in features {
+        let Some(start) = feature.find("[[") else {
+            continue;
+        };
+        let Some(end) = feature[start..].rfind("]]") else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<Vec<Vec<usize>>>(&feature[start..start + end + 2])
+        else {
+            continue;
+        };
+        for table in parsed {
+            let sorted = (0..table.len()).collect::<Vec<_>>();
+            let mut check = table.clone();
+            check.sort_unstable();
+            if !table.is_empty() && check == sorted {
+                tables.push(table);
+            }
+        }
+    }
+    tables
+}
+
+/// Applies the current probe's permutation tables to stored answer arrays. A table with one
+/// extra leading element applies to the tail after the unchanged leading element.
+fn permute_arrays(recorded: &[Vec<usize>], current: &[Vec<usize>], fields: &mut JsObject) {
+    for now in current {
+        let Some(old) = recorded.iter().find(|table| table.len() == now.len()) else {
+            continue;
+        };
+        if now == old {
+            continue;
+        }
+        let mut inverse = vec![0usize; old.len()];
+        for (index, &value) in old.iter().enumerate() {
+            if value < inverse.len() {
+                inverse[value] = index;
+            }
+        }
+        for value in fields.values_mut() {
+            let JsValue::Array(items) = value else {
+                continue;
+            };
+            if items.len() != now.len() && items.len() != now.len() + 1 {
+                continue;
+            }
+            let skip = items.len() - now.len();
+            let reordered: Vec<JsValue> = (0..now.len())
+                .map(|index| items[skip + inverse[now[index]]].clone())
+                .collect();
+            items.truncate(skip);
+            items.extend(reordered);
+        }
+    }
+}
+
+/// Reorders stored replayed arrays according to the permutation tables in the current probe's
+/// features, relative to the capture those answers came from.
+pub(crate) fn permute_replayed(partner: usize, features: &[String], fields: &mut JsObject) {
+    let Some(fresh) = BRIDGE.fresh_probes.get(&partner) else {
+        return;
+    };
+    let recorded = permutation_tables(fresh);
+    if recorded.is_empty() {
+        return;
+    }
+    let current = permutation_tables(features);
+    permute_arrays(&recorded, &current, fields);
+}
+
 /// Renames strings and object keys using `rename`, including randomized names inside longer
 /// strings, such as a list of names or a style rule's selector.
 fn rewrite<'a>(value: &mut JsValue, rename: &impl Fn(&str) -> Option<&'a String>) {
@@ -1253,6 +1326,43 @@ mod tests {
         vocabulary.rewrite_to_session(0, &mut object);
         assert_eq!(JsValue::Object(object), json!({"Efgh3": 1}));
         assert_eq!(vocabulary.to_session(1, "Uvwx2"), "Wxyz2");
+    }
+}
+
+#[cfg(test)]
+mod permutation_tests {
+    use super::*;
+    use crate::js::json;
+
+    #[test]
+    fn applies_recorded_and_current_permutations_to_an_array() {
+        let recorded = vec![vec![2, 0, 1]];
+        let current = vec![vec![1, 2, 0]];
+        let mut fields = JsObject::from_iter([("result".into(), json!(["a", "b", "c"]))]);
+        permute_arrays(&recorded, &current, &mut fields);
+        assert_eq!(JsValue::Object(fields), json!({"result": ["c", "a", "b"]}));
+    }
+
+    #[test]
+    fn leaves_a_leading_element_in_place_when_reordering_the_tail() {
+        let recorded = vec![vec![1, 0]];
+        let current = vec![vec![1, 0]];
+        let mut fields = JsObject::from_iter([("result".into(), json!(["_root", "a", "b"]))]);
+        permute_arrays(&[vec![0, 1]], &[vec![1, 0]], &mut fields);
+        assert_eq!(
+            JsValue::Object(fields),
+            json!({"result": ["_root", "b", "a"]})
+        );
+        let _ = (recorded, current);
+    }
+
+    #[test]
+    fn parses_permutation_tables_from_feature_strings() {
+        let feature = "\u{3}1[[1,0],[2,0,1]]\u{0}\u{0}".to_owned();
+        assert_eq!(
+            permutation_tables(&[feature]),
+            vec![vec![1, 0], vec![2, 0, 1]]
+        );
     }
 }
 
