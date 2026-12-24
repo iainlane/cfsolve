@@ -108,9 +108,9 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
             engine,
         ));
     }
-    let mut globals = merged.audit_globals.0.clone();
-    globals.extend(replay::Globals::recover(&session.fetched.source).0);
-    let globals = replay::Globals(globals);
+    let mut entries = merged.audit_globals.entries.clone();
+    entries.extend(replay::Globals::recover(&session.fetched.source).entries);
+    let globals = replay::Globals::new(entries, &session.fetched.source);
     let stored = replay::Session {
         iframe_html: &session.fetched.iframe.html,
         iframe_url: session.fetched.iframe.url.as_str(),

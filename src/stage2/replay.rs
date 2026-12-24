@@ -164,7 +164,7 @@ impl Answers {
             vocabulary.rewrite_to_reference(position, &mut fields);
             // Replay refreshes an audit's navigation sizes and trace by reference name.
             if operation.family() == Kind::EnvironmentAudit {
-                for (name, signature) in &globals.0 {
+                for (name, signature) in &globals.entries {
                     let name = vocabulary.to_reference(position, name).to_owned();
                     answers.globals.insert(name, signature.clone());
                 }
@@ -492,10 +492,11 @@ fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, gl
             continue;
         }
         for member in members {
-            let global = member
-                .as_str()
-                .and_then(|name| name.strip_prefix("o."))
-                .filter(|name| vocabulary::is_hex_name(name));
+            let member_name = member.as_str().and_then(|name| name.strip_prefix("o."));
+            if member_name.is_some_and(|name| globals.is_excluded(name)) {
+                continue;
+            }
+            let global = member_name.filter(|name| vocabulary::is_hex_name(name));
             let Some(global) = global else {
                 group(groups, key.clone()).push(member);
                 continue;
@@ -503,7 +504,10 @@ fn refresh_globals(groups: &mut JsObject, mapping: &BTreeMap<String, String>, gl
             let Some(current) = mapping.get(global) else {
                 continue;
             };
-            let current_key = globals.0.get(current).and_then(Signature::audit_value);
+            let current_key = globals
+                .entries
+                .get(current)
+                .and_then(Signature::audit_value);
             let current_key = current_key.unwrap_or(&key).to_owned();
             group(groups, current_key).push(json!(format!("o.{current}")));
         }
@@ -676,7 +680,7 @@ mod tests {
             "_222222222222222222222222": ["o._111111111111111111111111", "other"]
         }))
         .unwrap();
-        refresh_globals(&mut groups, &globals.mapping(&recorded.0), &globals);
+        refresh_globals(&mut groups, &globals.mapping(&recorded.entries), &globals);
         assert_eq!(
             json!(groups),
             json!({

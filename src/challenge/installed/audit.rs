@@ -9,7 +9,7 @@ use super::{Held, Installed};
 use crate::challenge;
 use crate::js::{JsValue, json};
 use crate::listing::fold::{Frame, Known};
-use crate::vm::{Effect, Listing, Term};
+use crate::vm::{Constant, Effect, Listing, Term};
 
 pub(super) fn read(listing: &Listing, installed: &mut Installed) {
     let mut frame = Frame::<Held>::default();
@@ -71,18 +71,27 @@ pub(super) fn read(listing: &Listing, installed: &mut Installed) {
                                 return;
                             };
                             let role = if members.is_empty() {
-                                "empty-array"
+                                Some("empty-array")
                             } else {
-                                "native-array"
+                                Some("native-array")
                             };
                             (role, members.join(","))
                         }
-                        Some(Known::Ext(Held::GpuPromise)) => ("gpu-adapter", "o".into()),
-                        Some(Known::Ext(Held::ClockDelta)) => ("clock-delta", String::new()),
+                        Some(Known::Ext(Held::GpuPromise)) => (Some("gpu-adapter"), "o".into()),
+                        Some(Known::Ext(Held::ClockDelta)) => (Some("clock-delta"), String::new()),
+                        Some(Known::Ext(Held::EmptyArray)) => (Some("empty-array"), String::new()),
+                        Some(Known::Literal(JsValue::String(text))) => (None, text.clone()),
+                        Some(Known::Literal(JsValue::Number(number))) => (None, number.to_string()),
+                        Some(Known::Literal(JsValue::Bool(true))) => (None, "T".into()),
+                        Some(Known::Literal(JsValue::Bool(false))) => (None, "F".into()),
+                        Some(Known::Object(_)) => (None, "o".into()),
+                        Some(Known::Ext(Held::Built(_))) => (None, "N".into()),
                         _ => return,
                     };
                     installed.audit.insert(name.into(), audit);
-                    installed.audit_roles.insert(name.into(), role.into());
+                    if let Some(role) = role {
+                        installed.audit_roles.insert(name.into(), role.into());
+                    }
                 },
             );
         }
@@ -96,6 +105,20 @@ fn evaluate(frame: &Frame<Held>, value: &Term, pc: u32) -> Option<Known<Held>> {
     };
     match value {
         Term::Array(elements) if elements.is_empty() => {
+            return Some(Known::Ext(Held::AuditArray(Rc::default())));
+        }
+        Term::Call {
+            callee,
+            this: None,
+            arguments,
+        } if arguments.is_empty()
+            && matches!(
+                &**callee,
+                Term::Get(object, key)
+                    if matches!(&**object, Term::Field(field) if field == "l")
+                        && matches!(&**key, Term::Const(Constant::Number(number)) if *number == 2.0)
+            ) =>
+        {
             return Some(Known::Ext(Held::AuditArray(Rc::default())));
         }
         Term::Get(_, key) => {
