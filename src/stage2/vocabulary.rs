@@ -364,13 +364,7 @@ impl Names {
         if let Some(reference) = self.to_reference.remove(session) {
             self.to_session.remove(&reference);
         }
-        if let Some(reference) = self
-            .to_session
-            .iter()
-            .find_map(|(reference, value)| (value == session).then(|| reference.clone()))
-        {
-            self.to_session.remove(&reference);
-        }
+        self.to_session.retain(|_, value| value != session);
     }
 
     /// Removes every pair whose reference name is `reference`.
@@ -1458,6 +1452,17 @@ mod anchored_tests {
         let mapped = anchored_tokens(&fresh, &live, &targets, &available);
         let expected = token('3');
         assert_eq!(mapped.get(token('a').as_str()), Some(&expected.as_str()));
+    }
+    #[test]
+    fn removing_a_session_clears_all_reference_aliases() {
+        let mut names = Names::default();
+        names.to_session.insert("first".into(), "live".into());
+        names.to_session.insert("second".into(), "live".into());
+        names.to_reference.insert("live".into(), "first".into());
+        names.remove_session("live");
+        assert_eq!(names.to_session.get("first"), None);
+        assert_eq!(names.to_session.get("second"), None);
+        assert_eq!(names.to_reference.get("live"), None);
     }
     #[test]
     fn forgetting_a_reference_clears_both_directions() {
