@@ -110,7 +110,11 @@ impl Geometry {
     /// Formats the stack of an `Error` created in the innermost frame for `engine`.
     #[must_use]
     pub fn format(&self, origin: &ScriptPosition, engine: Engine) -> String {
-        let stack = engine.error_stack(self.placed(origin, engine));
+        let frames: Vec<_> = match engine {
+            Engine::Chromium => self.placed(origin, engine).take(V8_STACK_LIMIT).collect(),
+            Engine::WebKit => self.placed(origin, engine).collect(),
+        };
+        let stack = engine.error_stack(frames);
         if engine == Engine::WebKit && self.reflected {
             return format!("construct@[native code]\n{stack}");
         }
@@ -211,7 +215,6 @@ pub fn recover_probe(
             Resumption::WorkerMessage => (1, "Worker.<anonymous>"),
         };
         chain.frames.extend(machine.listener(arity, name)?);
-        chain.frames.truncate(V8_STACK_LIMIT);
         Ok(chain)
     })
 }
