@@ -13,7 +13,7 @@ use wreq::{Response, StatusCode};
 use super::client::BrowserClient;
 use super::decode::{self, ResponseMetrics};
 use super::header_order::RequestKind;
-use super::referrer::{self, ReferrerPolicy};
+use super::referrer::ReferrerPolicy;
 use crate::engine::Engine;
 
 /// Fetched iframe URL, HTML, and navigation measurements.
@@ -314,12 +314,9 @@ pub async fn fetch_image(client: &BrowserClient, iframe: &Iframe, url: &Url) -> 
         .context("loading a challenge image")
 }
 
-/// Returns the iframe request's referrer. WebKit exposes only the iframe URL's origin.
-fn iframe_referrer(client: &BrowserClient, iframe: &Iframe) -> String {
-    match client.engine {
-        Engine::Chromium => iframe.url.to_string(),
-        Engine::WebKit => referrer::origin_referrer(&iframe.url),
-    }
+/// Returns the iframe request's referrer.
+fn iframe_referrer(_client: &BrowserClient, iframe: &Iframe) -> String {
+    iframe.url.to_string()
 }
 
 /// Worker fetch options that affect request headers and cookies.
@@ -549,9 +546,9 @@ mod tests {
             "accept sec-fetch-site priority sec-fetch-mode user-agent accept-language \
              sec-fetch-dest referer accept-encoding",
             loaded,
-            "accept content-type sec-fetch-site origin cf-chl content-length sec-fetch-mode \
-             user-agent referer sec-fetch-dest cf-chl-ra accept-language priority \
-             accept-encoding",
+            "accept content-type cache-control pragma sec-fetch-site origin cf-chl \
+             content-length sec-fetch-mode user-agent referer sec-fetch-dest cf-chl-ra \
+             accept-language priority accept-encoding",
             loaded,
             "sec-fetch-dest user-agent accept sec-fetch-site cache-control sec-fetch-mode \
              accept-language priority accept-encoding",
@@ -559,8 +556,8 @@ mod tests {
         assert!(heads[2].starts_with("get /b/api.js "), "{}", heads[2]);
         for head in &heads[4..6] {
             assert!(
-                head.contains(&format!("referer: http://{address}/\r\n")),
-                "inside the iframe, only its origin is the referrer: {head}"
+                head.contains(&format!("referer: http://{address}/iframe\r\n")),
+                "inside the iframe, the iframe URL is the referrer: {head}"
             );
         }
         assert_eq!(header_names(&heads), expected);
@@ -630,7 +627,6 @@ mod tests {
         ] {
             assert!(headers.contains(expected), "missing {expected}: {headers}");
         }
-        // WebKit sends only the iframe's origin.
-        assert!(headers.contains(&format!("referer: http://{address}/\r\n")));
+        assert!(headers.contains(&format!("referer: http://{address}/iframe?lang=auto\r\n")));
     }
 }

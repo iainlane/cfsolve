@@ -87,6 +87,8 @@
         "orchestrator_post": [
           "accept: */*",
           "content-type",
+          "cache-control: no-cache",
+          "pragma: no-cache",
           "sec-fetch-site: same-origin",
           "origin",
           "cf-chl",
@@ -103,6 +105,8 @@
         "challenge_post": [
           "accept: */*",
           "content-type",
+          "cache-control: no-cache",
+          "pragma: no-cache",
           "sec-fetch-site: same-origin",
           "origin",
           "cf-chl",
