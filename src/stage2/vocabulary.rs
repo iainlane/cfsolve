@@ -373,6 +373,20 @@ impl Names {
         }
     }
 
+    /// Removes every pair whose reference name is `reference`.
+    fn remove_reference(&mut self, reference: &str) {
+        if let Some(session) = self.to_session.remove(reference) {
+            self.to_reference.remove(&session);
+        }
+        if let Some(session) = self
+            .to_reference
+            .iter()
+            .find_map(|(session, value)| (value == reference).then(|| session.clone()))
+        {
+            self.to_reference.remove(&session);
+        }
+    }
+
     /// Pairs `session` with `reference`, in place of any pair either name had.
     fn pair(&mut self, session: String, reference: String) {
         if let Some(old) = self.to_reference.remove(&session) {
@@ -649,6 +663,16 @@ impl Vocabulary {
         for (session, reference) in pairs {
             // Identical names are kept too, so the program-wide map cannot rename them.
             names.pair(session, reference.to_owned());
+        }
+    }
+
+    /// Removes any pair naming `references` in direction reference to session.
+    pub(crate) fn forget_references(&mut self, index: usize, references: &[&str]) {
+        for reference in references {
+            self.global.remove_reference(reference);
+            if let Some(names) = self.probes.get_mut(index) {
+                names.remove_reference(reference);
+            }
         }
     }
 
@@ -1324,6 +1348,24 @@ mod anchored_tests {
         let mapped = anchored_tokens(&fresh, &live, &targets, &available);
         let expected = token('3');
         assert_eq!(mapped.get(token('a').as_str()), Some(&expected.as_str()));
+    }
+    #[test]
+    fn forgetting_a_reference_clears_both_directions() {
+        let mut global = Names::default();
+        global.pair("live_global".into(), "ref_global".into());
+        let mut local = Names::default();
+        local.pair("live".into(), "ref".into());
+        let mut vocabulary = Vocabulary {
+            global,
+            probes: vec![local],
+            partners: vec![Some(4)],
+            candidates: vec![None],
+        };
+        vocabulary.forget_references(0, &["ref", "ref_global"]);
+        assert_eq!(vocabulary.to_session(0, "ref"), "ref");
+        assert_eq!(vocabulary.to_reference(0, "live"), "live");
+        assert_eq!(vocabulary.to_session(0, "ref_global"), "ref_global");
+        assert_eq!(vocabulary.to_reference(0, "live_global"), "live_global");
     }
     #[test]
     fn hex_names_finds_embedded_rule_names() {

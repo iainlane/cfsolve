@@ -13,6 +13,7 @@ use crate::js::{JsObject, JsValue};
 use crate::listing::Index;
 use crate::script::Source;
 use crate::stage2::payload::{self, Layout};
+use crate::stage2::probes::worker_fetch;
 use crate::stage2::records::{Envelope, Probe, ProbePlan, WriteOrder};
 use crate::stage2::reference::ISOLATION_FAILURE_FIELDS;
 use crate::stage2::registry::{AUDIT_PROBE, Kind, Operation};
@@ -150,6 +151,11 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
         .map(|probe| token_order(&listing, probe.function.pc))
         .collect();
     let mut vocabulary = Vocabulary::infer_with_orders(&session_features, &token_orders);
+    for position in 0..discovery.probes.len() {
+        if vocabulary.partner(position) == Some(4) {
+            vocabulary.forget_references(position, &worker_fetch::OUTPUTS);
+        }
+    }
     for (position, raw) in discovery.probes.iter().enumerate() {
         if vocabulary.partner(position) == Some(AUDIT_PROBE)
             && let Some(names) = audit::names(&index, &raw.writes.fields)
