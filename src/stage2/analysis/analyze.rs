@@ -1,6 +1,6 @@
 //! Runs the analysis pipeline described by [`super`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 use anyhow::Result;
@@ -18,7 +18,7 @@ use crate::stage2::reference::ISOLATION_FAILURE_FIELDS;
 use crate::stage2::registry::{AUDIT_PROBE, Kind, Operation};
 use crate::stage2::trace::Trace;
 use crate::stage2::vocabulary::{self, Vocabulary};
-use crate::vm::{Constant, Effect, Failure, Position, Term};
+use crate::vm::{Constant, Effect, Failure, Listing, Position, Term};
 
 /// A recovered probe plan with supporting analysis evidence.
 pub struct Analysis {
@@ -144,7 +144,12 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
         .iter()
         .map(|probe| probe.features.as_slice())
         .collect();
-    let mut vocabulary = Vocabulary::infer(&session_features);
+    let token_orders: Vec<Vec<String>> = discovery
+        .probes
+        .iter()
+        .map(|probe| token_order(&listing, probe.function.pc))
+        .collect();
+    let mut vocabulary = Vocabulary::infer_with_orders(&session_features, &token_orders);
     for (position, raw) in discovery.probes.iter().enumerate() {
         if vocabulary.partner(position) == Some(AUDIT_PROBE)
             && let Some(names) = audit::names(&index, &raw.writes.fields)
@@ -255,6 +260,78 @@ pub fn analyze(source: &Source, program: &[u8]) -> Result<Analysis> {
     })
 }
 
+/// Collects a probe's token names in deterministic control-flow traversal order.
+fn token_order(listing: &Listing, entry: u32) -> Vec<String> {
+    let mut hidden: HashMap<u32, Vec<u32>> = HashMap::new();
+    for branch in &listing.hidden {
+        hidden
+            .entry(branch.compare)
+            .or_default()
+            .push(branch.target.pc);
+    }
+    let mut seen = BTreeSet::new();
+    let mut seen_tokens = HashSet::new();
+    let mut tokens = Vec::new();
+    let mut pending = vec![entry];
+    while let Some(pc) = pending.pop() {
+        if !seen.insert(pc) {
+            continue;
+        }
+        let Some(instruction) = listing.instructions.get(&pc) else {
+            continue;
+        };
+        let text = instruction.to_string();
+        for token in hex_tokens(&text) {
+            if seen_tokens.insert(token.to_owned()) {
+                tokens.push(token.to_owned());
+            }
+        }
+        let mut exits = Vec::new();
+        let mut closures = Vec::new();
+        for path in &instruction.paths {
+            if let Some(next) = path.exit.continues_at() {
+                exits.push(next.pc);
+            }
+            for effect in &path.effects {
+                effect.visit_terms(&mut |term| {
+                    if let Term::Closure { pc, .. } = term {
+                        closures.push(*pc);
+                    }
+                });
+            }
+        }
+        closures.sort_unstable();
+        closures.dedup();
+        closures.reverse();
+        pending.extend(closures);
+        exits.reverse();
+        pending.extend(exits);
+        if let Some(targets) = hidden.get(&pc) {
+            for target in targets.iter().rev() {
+                pending.push(*target);
+            }
+        }
+    }
+    tokens
+}
+
+/// Returns the randomized token names found in `text`, in order.
+fn hex_tokens(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut tokens = Vec::new();
+    for at in 0..bytes.len() {
+        if bytes[at] != b'_' {
+            continue;
+        }
+        if let Some(candidate) = text.get(at..at + 25)
+            && vocabulary::is_hex_name(candidate)
+        {
+            tokens.push(candidate);
+        }
+    }
+    tokens
+}
+
 /// Recovers the isolation probe's failure marker from its collection function. The marker is
 /// a literal in that function, but not a discovered feature because it sits on a hidden branch.
 fn isolation_literal(index: &Index, features: &[String]) -> Option<String> {
@@ -281,20 +358,24 @@ fn isolation_literal(index: &Index, features: &[String]) -> Option<String> {
         .filter_map(|(owner, score)| (score == max).then_some(owner))
         .collect();
     let owner = crate::candidates::exactly_one(owners, "isolation probe function").ok()?;
-    let mut literals = BTreeSet::new();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for (_, effect) in index.effects_in(index.function_at(owner)) {
         effect.visit_terms(&mut |term| {
             if let Some(text) = term.string()
                 && vocabulary::is_hex_name(text)
                 && !known.contains(text)
             {
-                literals.insert(text.to_owned());
+                *counts.entry(text.to_owned()).or_default() += 1;
             }
         });
     }
-    crate::candidates::exactly_one(literals, "isolation failure marker").ok()
+    let fewest = counts.values().copied().min()?;
+    let candidates: Vec<String> = counts
+        .into_iter()
+        .filter_map(|(text, count)| (count == fewest).then_some(text))
+        .collect();
+    crate::candidates::exactly_one(candidates, "isolation failure marker").ok()
 }
-
 /// Recovers the environment probe's hidden gamepads token. The token is loaded only on the
 /// SecurityError branch, which normal feature discovery does not walk.
 fn environment_literal(index: &Index, features: &[String]) -> Option<String> {
@@ -470,6 +551,29 @@ mod tests {
         let features = vec!["_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned()];
         assert_eq!(
             environment_literal(&index, &features),
+            Some("_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned())
+        );
+    }
+    #[test]
+    fn isolation_marker_prefers_the_literal_written_once() {
+        let mut instructions = BTreeMap::new();
+        for (pc, instruction) in [
+            branch(100, "data:,0", 1, 101),
+            branch(101, "_aaaaaaaaaaaaaaaaaaaaaaaa", 2, 102),
+            branch(102, "_bbbbbbbbbbbbbbbbbbbbbbbb", 2, 103),
+            branch(103, "_aaaaaaaaaaaaaaaaaaaaaaaa", 2, 104),
+        ] {
+            instructions.insert(pc, instruction);
+        }
+        let listing = Listing {
+            instructions,
+            functions: vec![Position::new(100, 0)],
+            ..Listing::default()
+        };
+        let index = Index::new(&listing);
+        let features = vec!["data:,0".to_owned()];
+        assert_eq!(
+            isolation_literal(&index, &features),
             Some("_bbbbbbbbbbbbbbbbbbbbbbbb".to_owned())
         );
     }

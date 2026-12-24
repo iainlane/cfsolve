@@ -51,12 +51,14 @@ struct Names {
 struct BridgeData {
     old_to_fresh: HashMap<usize, HashMap<String, String>>,
     fresh_probes: HashMap<usize, Vec<String>>,
+    fresh_orders: HashMap<usize, Vec<String>>,
 }
 
 #[derive(Deserialize)]
 struct RawBridge {
     old_to_fresh: HashMap<String, HashMap<String, String>>,
     fresh_probes: HashMap<String, Vec<String>>,
+    fresh_orders: HashMap<String, Vec<String>>,
 }
 
 /// Current `g`-build vocabulary captured from a browser session. Stored answers still use
@@ -75,9 +77,15 @@ static BRIDGE: LazyLock<BridgeData> = LazyLock::new(|| {
         .into_iter()
         .filter_map(|(reference, features)| reference.parse::<usize>().ok().map(|r| (r, features)))
         .collect();
+    let fresh_orders = raw
+        .fresh_orders
+        .into_iter()
+        .filter_map(|(reference, order)| reference.parse::<usize>().ok().map(|r| (r, order)))
+        .collect();
     BridgeData {
         old_to_fresh,
         fresh_probes,
+        fresh_orders,
     }
 });
 
@@ -382,10 +390,23 @@ impl Vocabulary {
     /// Infers name mappings from each probe's collection strings.
     #[must_use]
     pub fn infer<S: AsRef<[String]>>(session: &[S]) -> Self {
-        Self::between(session, &REFERENCE.probes)
+        Self::between(session, &REFERENCE.probes, None)
     }
 
-    fn between<S: AsRef<[String]>>(session: &[S], reference: &[Vec<String>]) -> Self {
+    /// Infers name mappings from collection strings and each probe's tokens in traversal order.
+    #[must_use]
+    pub(crate) fn infer_with_orders<S: AsRef<[String]>>(
+        session: &[S],
+        orders: &[Vec<String>],
+    ) -> Self {
+        Self::between(session, &REFERENCE.probes, Some(orders))
+    }
+
+    fn between<S: AsRef<[String]>>(
+        session: &[S],
+        reference: &[Vec<String>],
+        orders: Option<&[Vec<String>]>,
+    ) -> Self {
         let (partners, candidates) = pair_probes(session, reference);
         let mut all = Votes::new();
         let mut probes = Vec::with_capacity(session.len());
@@ -408,11 +429,11 @@ impl Vocabulary {
             partners,
             candidates,
         };
-        vocabulary.apply_bridge(session);
+        vocabulary.apply_bridge(session, orders);
         vocabulary
     }
 
-    fn apply_bridge<S: AsRef<[String]>>(&mut self, session: &[S]) {
+    fn apply_bridge<S: AsRef<[String]>>(&mut self, session: &[S], orders: Option<&[Vec<String>]>) {
         let mut probe_counts: HashMap<String, usize> = HashMap::new();
         for features in session {
             let seen: HashSet<&str> = features
@@ -433,6 +454,17 @@ impl Vocabulary {
             };
             let Some(fresh_features) = BRIDGE.fresh_probes.get(&partner) else {
                 continue;
+            };
+            let positional: HashMap<&str, &str> = match (
+                BRIDGE.fresh_orders.get(&partner),
+                orders.and_then(|orders| orders.get(index)),
+            ) {
+                (Some(fresh), Some(live)) if fresh.len() == live.len() => fresh
+                    .iter()
+                    .map(String::as_str)
+                    .zip(live.iter().map(String::as_str))
+                    .collect(),
+                _ => HashMap::new(),
             };
             let live_features = features.as_ref();
             let live_context = contexts(live_features);
@@ -562,11 +594,17 @@ impl Vocabulary {
                     mapped.insert(target, token);
                 }
             }
+            let positional_used = !positional.is_empty();
             for (old, fresh) in old_to_fresh {
-                let Some(live) = mapped.get(fresh.as_str()) else {
+                let live = if positional_used {
+                    positional.get(fresh.as_str()).copied()
+                } else {
+                    mapped.get(fresh.as_str()).copied()
+                };
+                let Some(live) = live else {
                     continue;
                 };
-                if *live == old {
+                if live == old.as_str() {
                     continue;
                 }
                 let names = &mut self.probes[index];
@@ -1099,7 +1137,7 @@ mod tests {
         let reference = [strings(
             "pop length IOca9 DIEq4 :n.platform, Ijda0 <b_id=\"Asdf2\">",
         )];
-        let vocabulary = Vocabulary::between(&session, &reference);
+        let vocabulary = Vocabulary::between(&session, &reference, None);
         assert_eq!(vocabulary.to_reference(0, "OfJgC4"), "IOca9");
         assert_eq!(vocabulary.to_reference(0, "DgGDH1"), "DIEq4");
         assert_eq!(vocabulary.to_reference(0, "Qwer1"), "Asdf2");
@@ -1169,7 +1207,7 @@ mod tests {
         // The reference reuses one name where the session has two.
         let session = [strings("a:b Abcd1 c:d"), strings("e:f Wxyz2 g:h")];
         let reference = [strings("a:b Qrst1 c:d"), strings("e:f Qrst1 g:h")];
-        let vocabulary = Vocabulary::between(&session, &reference);
+        let vocabulary = Vocabulary::between(&session, &reference, None);
         assert_eq!(vocabulary.to_reference(0, "Abcd1"), "Qrst1");
         assert_eq!(vocabulary.to_reference(1, "Wxyz2"), "Qrst1");
         let mut object = JsObject::from_iter([("Qrst1".into(), json!("Qrst1"))]);
@@ -1182,7 +1220,7 @@ mod tests {
     fn pinned_names_replace_aligned_pairs_in_their_probe() {
         let session = [strings("a:b Abcd1 c:d"), strings("e:f Wxyz2 g:h")];
         let reference = [strings("a:b Qrst1 c:d"), strings("e:f Uvwx2 g:h")];
-        let mut vocabulary = Vocabulary::between(&session, &reference);
+        let mut vocabulary = Vocabulary::between(&session, &reference, None);
         vocabulary.pin(0, [("Efgh3".into(), "Qrst1"), ("Ijkl4".into(), "Ijkl4")]);
         assert_eq!(vocabulary.to_reference(0, "Efgh3"), "Qrst1");
         assert_eq!(vocabulary.to_session(0, "Qrst1"), "Efgh3");
@@ -1298,7 +1336,7 @@ mod anchored_tests {
     #[test]
     fn bridge_maps_embedded_selector_names() {
         let old = "_c806a4f4b4a918ebf8b90c67";
-        let fresh = "_e786092da1a66d9c92794fb1";
+        let fresh = "_4bc6651cb532610e598c54ca";
         let live = "_1234567890abcdef12345678";
         let fresh_features = &BRIDGE.fresh_probes[&31];
         let live_features: Vec<String> = fresh_features
@@ -1312,7 +1350,7 @@ mod anchored_tests {
             partners: vec![Some(31), None, None],
             candidates: vec![None; 3],
         };
-        vocabulary.apply_bridge(&session);
+        vocabulary.apply_bridge(&session, None);
         assert_eq!(vocabulary.to_session(0, old), live);
         let mut object = JsObject::from_iter([("rule".into(), json!(format!(".{old} {{}}")))]);
         vocabulary.rewrite_to_session(0, &mut object);
