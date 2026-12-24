@@ -214,9 +214,13 @@ fn decoded_result_field(features: &[String], header: &BTreeSet<String>) -> Optio
     }
     let is_result = |name: &String| vocabulary::is_hex_name(name) && !header.contains(name);
     for anchor in ["window", "stack"] {
-        if let Some(index) = features.iter().position(|text| text == anchor)
-            && let Some(name) = features[index + 1..].iter().find(|name| is_result(name))
-        {
+        let Some(index) = features.iter().position(|text| text == anchor) else {
+            continue;
+        };
+        if let Some(name) = features[index + 1..].iter().find(|name| is_result(name)) {
+            return Some(name.clone());
+        }
+        if let Some(name) = features[..index].iter().rev().find(|name| is_result(name)) {
             return Some(name.clone());
         }
     }
