@@ -109,7 +109,7 @@ impl PostLog {
         }
         entry.insert(
             self.answered.clone(),
-            json!(post.ended_ms() - origin_ms as f64),
+            json!((post.ended_ms() - origin_ms as f64).floor()),
         );
         options
             .get_mut(&self.option)
