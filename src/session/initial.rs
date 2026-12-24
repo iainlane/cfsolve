@@ -171,31 +171,6 @@ impl Merged {
     }
 }
 
-/// Draws the action identifier the parent renderer supplies to the iframe.
-fn random_trace_id() -> Result<String> {
-    let mut bytes = [0u8; 10];
-    getrandom::fill(&mut bytes).context("drawing the challenge action id")?;
-    let hex: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-    Ok(format!("{hex}-1"))
-}
-
-/// Draws the challenge data UUID the parent renderer supplies to the iframe.
-fn random_session_id() -> Result<String> {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).context("drawing the challenge data id")?;
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hex = |slice: &[u8]| -> String { slice.iter().map(|byte| format!("{byte:02x}")).collect() };
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        hex(&bytes[0..4]),
-        hex(&bytes[4..6]),
-        hex(&bytes[6..8]),
-        hex(&bytes[8..10]),
-        hex(&bytes[10..16]),
-    ))
-}
-
 impl EmbeddingPage {
     /// A rendered widget and the page layout around it.
     #[must_use]
@@ -388,8 +363,6 @@ pub(crate) fn merge(
     let mut unset: Vec<String> = Vec::new();
     let action_option = program.initial_field(16).map(str::to_owned);
     let cdata_option = program.initial_field(39).map(str::to_owned);
-    let trace_id = random_trace_id()?;
-    let session_id = random_session_id()?;
     let built = FirstPayload::build(
         sink,
         program,
@@ -404,12 +377,6 @@ pub(crate) fn merge(
                 &embedding_page.page.url.origin().ascii_serialization(),
                 merged_at,
             );
-            if let Some(name) = &action_option {
-                options.insert(name.clone(), json!(trace_id));
-            }
-            if let Some(name) = &cdata_option {
-                options.insert(name.clone(), json!(session_id));
-            }
             (mapping.merged(), merged_at)
         },
     )?;
@@ -431,6 +398,14 @@ pub(crate) fn merge(
     });
     let mut first = built.plaintext;
     let options = &built.program.request.options;
+    let option_text = |name: Option<&str>| {
+        name.and_then(|name| options.get(name))
+            .and_then(JsValue::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let trace_id = option_text(action_option.as_deref());
+    let session_id = option_text(cdata_option.as_deref());
     let elapsed = page.intervals.send;
     payload::append_send_time(&mut first, &built.state, options, &resources, elapsed);
     sink.progress(&format!(

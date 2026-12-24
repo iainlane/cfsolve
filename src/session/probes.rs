@@ -155,8 +155,6 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
         .map_or(0, |mark| schedule.send_at - mark);
     payload::append_send_time(&mut plaintext, &merged.state, &options, &resources, elapsed);
     let serialized_body = if let Some(initial) = session.encoder.initial_serialization() {
-        let mut prefix = [0u8; 8];
-        getrandom::fill(&mut prefix).context("drawing the second payload prefix")?;
         let trace_id = &merged.trace_id;
         let session_id = &merged.session_id;
         let locale = "en-us".to_owned();
@@ -176,7 +174,6 @@ pub(crate) async fn prepare(session: &WidgetSession<'_>, solve: &Solve) -> Resul
             elapsed_ms,
             trace_id,
             session_id,
-            prefix,
             session.client.engine(),
         )?;
         bytes.map(|bytes| session.encoder.encode_serialized(&bytes))

@@ -292,7 +292,6 @@ impl ProbePlan {
         elapsed_ms: i64,
         trace_id: &str,
         session_id: &str,
-        prefix: [u8; 8],
         engine: Engine,
     ) -> Result<Option<Vec<u8>>> {
         use crate::challenge::binary::serialize_schema;
@@ -307,7 +306,7 @@ impl ProbePlan {
             self.probes.len()
         );
         let envelope = self.record_fields.names();
-        let mut out = prefix.to_vec();
+        let mut out = serializer.prefix.to_vec();
         for (probe, schema) in self.probes.iter().zip(&serializer.probes) {
             let record = records
                 .get(&probe.index.to_string())
@@ -1085,7 +1084,7 @@ fn main_value(
             let from_first = first_payload
                 .get(name)
                 .filter(|value| !value.is_undefined() && node_compat(node, value).is_some());
-            candidate = if index == 38 {
+            candidate = if index == 38 || index == 54 {
                 from_first.or(from_payload)
             } else if index == 1 {
                 from_payload.or(from_first)
@@ -1100,9 +1099,13 @@ fn main_value(
         if index == 55 {
             object.insert(index.to_string(), json!(shadow_root));
         } else if index == 16 {
-            object.insert(index.to_string(), json!(trace_id));
+            if !trace_id.is_empty() {
+                object.insert(index.to_string(), json!(trace_id));
+            }
         } else if index == 39 {
-            object.insert(index.to_string(), json!(session_id));
+            if !session_id.is_empty() {
+                object.insert(index.to_string(), json!(session_id));
+            }
         } else if index == 52 {
             object.insert(index.to_string(), json!(0));
         } else if index == 45 {

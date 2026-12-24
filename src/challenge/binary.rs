@@ -287,6 +287,7 @@ pub(crate) struct SecondSerialization {
     pub probes: Vec<SecondSchema>,
     pub main: TaggedOrder,
     pub metadata: TaggedOrder,
+    pub prefix: [u8; 8],
 }
 
 /// A root tag and the order in which schema slot keys are serialized.
@@ -321,6 +322,7 @@ enum SimpleValue {
 
 struct Containers {
     values: HashMap<u32, std::collections::BTreeMap<String, SimpleValue>>,
+    header_containers: Vec<u32>,
     next: u32,
 }
 
@@ -328,6 +330,7 @@ impl Containers {
     fn new() -> Self {
         Self {
             values: HashMap::new(),
+            header_containers: Vec::new(),
             next: 0,
         }
     }
@@ -445,6 +448,41 @@ fn scan_containers(listing: &Listing) -> Containers {
             continue;
         };
         for effect in &path.effects {
+            effect.visit_terms(&mut |term| {
+                let Term::Call {
+                    callee,
+                    this: None,
+                    arguments,
+                } = term
+                else {
+                    return;
+                };
+                let is_header_write = matches!(
+                    callee.as_ref(),
+                    Term::Get(receiver, key)
+                        if matches!(receiver.as_ref(), Term::Field(field) if field == "l")
+                            && matches!(key.as_ref(), Term::Const(Constant::Number(number)) if *number == 35.0)
+                );
+                if !is_header_write
+                    || arguments.len() < 3
+                    || !matches!(
+                        arguments.get(1),
+                        Some(Term::Const(Constant::Number(number))) if *number == 9.0
+                    )
+                {
+                    return;
+                }
+                let container = match arguments.get(2) {
+                    Some(Term::Reg(register)) => registers.get(register),
+                    Some(Term::Temp(index)) => temps.get(*index),
+                    _ => None,
+                };
+                if let Some(SimpleValue::Container(id)) = container
+                    && !containers.header_containers.contains(id)
+                {
+                    containers.header_containers.push(*id);
+                }
+            });
             match effect {
                 Effect::Let(index, term) => {
                     let value = eval_simple(term, &registers, &temps, &mut containers);
@@ -636,6 +674,38 @@ fn string_constants(term: &Term, out: &mut Vec<String>) {
     });
 }
 
+fn find_prefix(containers: &Containers) -> Option<[u8; 8]> {
+    let mut found = None;
+    for id in &containers.header_containers {
+        let map = containers.values.get(id)?;
+        if map.len() != 8 {
+            continue;
+        }
+        let mut bytes = [0u8; 8];
+        let mut valid = true;
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            match map.get(&index.to_string()) {
+                Some(SimpleValue::Scalar(JsValue::Number(number)))
+                    if number.fract() == 0.0 && *number >= 0.0 && *number <= 255.0 =>
+                {
+                    *byte = *number as u8;
+                }
+                _ => {
+                    valid = false;
+                    break;
+                }
+            }
+        }
+        if valid {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(bytes);
+        }
+    }
+    found
+}
+
 /// Recovers per-probe schemas and the main/metadata serializers from a response program.
 pub(crate) fn read_second(
     listing: &Listing,
@@ -740,10 +810,13 @@ pub(crate) fn read_second(
         .context("the response program has no main binary serializer config")?;
     let metadata = find_config(&containers, 7)
         .context("the response program has no metadata binary serializer config")?;
+    let prefix =
+        find_prefix(&containers).context("the response program has no eight-byte header prefix")?;
     Ok(Some(SecondSerialization {
         probes,
         main,
         metadata,
+        prefix,
     }))
 }
 
@@ -1215,5 +1288,40 @@ mod typed_tests {
         encode_dynamic(&mut out, Some(&descriptor), &JsValue::Object(value))
             .expect("serialize object");
         assert_eq!(out, [10, 0, 1, 5, 4, 0, b'k', b'e', b'p', b't']);
+    }
+}
+
+#[cfg(test)]
+mod prefix_tests {
+    use super::*;
+
+    #[test]
+    fn finds_the_byte_array_written_as_the_header() {
+        let mut containers = Containers::new();
+        let id = containers.create();
+        let bytes = [0xc8, 0x7f, 0xb8, 0x4e, 0xe9, 0x7f, 0x32, 0xde];
+        for (index, byte) in bytes.into_iter().enumerate() {
+            containers.set(
+                id,
+                index.to_string(),
+                SimpleValue::Scalar(JsValue::Number(f64::from(byte))),
+            );
+        }
+        containers.header_containers.push(id);
+        assert_eq!(find_prefix(&containers), Some(bytes));
+    }
+
+    #[test]
+    fn ignores_byte_arrays_not_written_as_the_header() {
+        let mut containers = Containers::new();
+        let id = containers.create();
+        for index in 0..8 {
+            containers.set(
+                id,
+                index.to_string(),
+                SimpleValue::Scalar(JsValue::Number(f64::from(index))),
+            );
+        }
+        assert_eq!(find_prefix(&containers), None);
     }
 }
